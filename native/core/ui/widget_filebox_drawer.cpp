@@ -6,6 +6,7 @@
 #include "localization.h"
 #include "log.h"
 #include "motion.h"
+#include "shell/file_box_sysicons.h"
 #include "shell/games.h"
 #include "shell/shell_launch.h"
 #include "ui/widget_stacking.h"
@@ -636,12 +637,16 @@ bool DesktopWidgets::HandleFileBoxClick(Widget& w, POINT content)
             const size_t idx = size_t(_wtoi(h.id.c_str() + 5));
             if (idx < w.content.boxItems.size()) {
                 const BoxVisualItem& it = w.content.boxItems[idx];
-                LaunchRequest req;
-                req.target = it.fullPath;
-                req.verb = L"open";
-                req.kind = it.isDir ? LaunchTargetKind::Folder : it.isShortcut ? LaunchTargetKind::Shortcut : LaunchTargetKind::Document;
-                req.privilege = LaunchPrivilege::ShellDefault;
-                ShellLaunchAsync(std::move(req));
+                if (it.isSystemIcon) {
+                    LaunchDesktopSystemIcon(it.systemIcon);
+                } else {
+                    LaunchRequest req;
+                    req.target = it.fullPath;
+                    req.verb = L"open";
+                    req.kind = it.isDir ? LaunchTargetKind::Folder : it.isShortcut ? LaunchTargetKind::Shortcut : LaunchTargetKind::Document;
+                    req.privilege = LaunchPrivilege::ShellDefault;
+                    ShellLaunchAsync(std::move(req));
+                }
             }
             return true;
         }

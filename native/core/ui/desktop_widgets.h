@@ -175,9 +175,18 @@ private:
     void ShowFileBoxMenu(Widget& w, POINT screenPt);
     void ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT screenPt);
     void PickBoxFolder(Widget& w);
+    void AddSystemIconsToBox(Widget& w, const std::vector<DesktopSystemIcon>& icons, bool hideDesktop);
+    void RemoveSystemIconFromBox(Widget& w, DesktopSystemIcon icon);
+    void MoveSystemIconToBox(Widget& from, Widget& to, DesktopSystemIcon icon);
+    void ReleaseBoxSystemIcons(Widget& w);
+    bool HasOtherBoxHoldingHiddenSysIcon(const Widget* skip, DesktopSystemIcon icon) const;
+    void CollectVisibleDesktopSystemIcons(Widget& w);
+    void ShowSystemIconPicker(Widget& w, POINT screenPt);
+    void QueueEmptyRecycleBin(Widget& w);
+    void QueueDesktopRefresh();
 
     struct FileJob {
-        enum class Op { Load, Transfer, Recycle, ReturnSingle, ReturnNamed, ReturnAndRemove };
+        enum class Op { Load, Transfer, Recycle, ReturnSingle, ReturnNamed, ReturnAndRemove, EmptyRecycleBin, RefreshDesktop };
         Op op = Op::Load;
         void* widget = nullptr;
         void* refreshSource = nullptr;
@@ -187,6 +196,7 @@ private:
         UINT iconPx = 48;
         std::vector<std::wstring> paths;
         std::vector<std::wstring> filterNames;
+        std::vector<BoxSystemIconEntry> systemIcons;
         std::wstring singlePath;
         std::wstring removeName;
         bool managed = false;

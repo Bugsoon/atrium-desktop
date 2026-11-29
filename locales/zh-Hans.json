@@ -1147,6 +1147,14 @@
   "Choose folder for File Box": "选择文件盒对应的文件夹",
   "Compact box; drag files in, or drag to screen edge to hide": "紧凑文件盒；拖入文件整理，拖到屏幕边缘可自动隐藏",
   "Shared Atrium Boxes folder; returns files to Desktop on exit or removal": "共用 Atrium Boxes 目录；退出或删除盒子时文件自动归还桌面",
-  "Large box or external folder; dock at screen edges to auto-hide": "大容量文件盒，也可右键绑定外部文件夹或停靠边缘隐藏"
+  "Large box or external folder; dock at screen edges to auto-hide": "大容量文件盒，也可右键绑定外部文件夹或停靠边缘隐藏",
+  "System icons…": "系统图标…",
+  "Collect desktop system icons": "一键收纳桌面系统图标",
+  "Empty Recycle Bin": "清空回收站",
+  "Remove from Box": "从盒子移除",
+  "This PC": "此电脑",
+  "Recycle Bin": "回收站",
+  "Control Panel": "控制面板",
+  "User's Files": "用户的文件"
  }
 }

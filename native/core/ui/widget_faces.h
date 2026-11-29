@@ -6,6 +6,7 @@
 #include "icon_image.h"
 #include "shell/bluetooth_batteries.h"
 #include "shell/file_box_fs.h"
+#include "shell/file_box_sysicons.h"
 #include "shell/lunar.h"
 #include "shell/network_monitor.h"
 #include "shell/system_status.h"
@@ -82,6 +83,8 @@ struct BoxVisualItem {
     std::wstring fullPath;
     bool isDir = false;
     bool isShortcut = false;
+    bool isSystemIcon = false;
+    DesktopSystemIcon systemIcon = DesktopSystemIcon::ThisPc;
     std::shared_ptr<const IconImage> icon;
     std::wstring iconKey;
 };
@@ -115,6 +118,7 @@ struct WidgetContent {
     float boxScrollAlpha = 0.f;
     std::vector<StashedBoxItem> stashedItems;
     std::vector<std::wstring> managedItems;
+    std::vector<BoxSystemIconEntry> systemIcons;
 };
 
 // What every widget may show.

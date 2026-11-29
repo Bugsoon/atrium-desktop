@@ -4,6 +4,7 @@
 
 #include "localization.h"
 #include "log.h"
+#include "shell/file_box_sysicons.h"
 #include "shell/shell_icon.h"
 #include "win32_path.h"
 #include "../posted.h"
@@ -44,6 +45,7 @@ struct BoxFilesPayload {
 struct BoxOpDonePayload {
     void* widget = nullptr;
     bool removeWidget = false;
+    bool refreshRecycleBoxes = false;
     std::vector<void*> refreshWidgets;
     std::vector<std::wstring> addedNames;
     std::vector<std::wstring> removedFromSourceNames;
@@ -54,8 +56,32 @@ struct BoxOpDonePayload {
 struct BoxDropPayload {
     void* widget = nullptr;
     std::vector<std::wstring> paths;
+    std::vector<DesktopSystemIcon> systemIcons;
     bool copy = false;
 };
+
+DWORD PickDropEffect(DWORD allowed, bool copy, bool hasFiles, bool hasSystemIcons)
+{
+    if (!hasFiles && !hasSystemIcons)
+        return DROPEFFECT_NONE;
+    if (hasSystemIcons) {
+        if (!copy && (allowed & DROPEFFECT_MOVE))
+            return DROPEFFECT_MOVE;
+        if (allowed & DROPEFFECT_COPY)
+            return DROPEFFECT_COPY;
+        if (allowed & DROPEFFECT_LINK)
+            return DROPEFFECT_LINK;
+        return (allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+    }
+    const DWORD preferred = copy ? DROPEFFECT_COPY : DROPEFFECT_MOVE;
+    if (allowed & preferred)
+        return preferred;
+    if (allowed & DROPEFFECT_COPY)
+        return DROPEFFECT_COPY;
+    if (allowed & DROPEFFECT_MOVE)
+        return DROPEFFECT_MOVE;
+    return (allowed & DROPEFFECT_LINK) ? DROPEFFECT_LINK : DROPEFFECT_NONE;
+}
 
 class BoxDropTarget : public winrt::implements<BoxDropTarget, IDropTarget> {
 public:
@@ -74,9 +100,11 @@ public:
             return E_INVALIDARG;
         FORMATETC fe{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
         hasFiles_ = data && data->QueryGetData(&fe) == S_OK;
+        hasSystemIcons_ = data && !ExtractDesktopSystemIconsFromDataObject(data).empty();
         const bool copy = (keyState & MK_CONTROL) != 0;
-        *effect = hasFiles_ ? (copy ? DROPEFFECT_COPY : DROPEFFECT_MOVE) : DROPEFFECT_NONE;
-        if (hasFiles_ && onDrag_)
+        const bool ok = hasFiles_ || hasSystemIcons_;
+        *effect = PickDropEffect(*effect, copy, hasFiles_, hasSystemIcons_);
+        if (ok && *effect != DROPEFFECT_NONE && onDrag_)
             onDrag_(true, copy);
         return S_OK;
     }
@@ -86,8 +114,9 @@ public:
         if (!effect)
             return E_INVALIDARG;
         const bool copy = (keyState & MK_CONTROL) != 0;
-        *effect = hasFiles_ ? (copy ? DROPEFFECT_COPY : DROPEFFECT_MOVE) : DROPEFFECT_NONE;
-        if (hasFiles_ && onDrag_)
+        const bool ok = hasFiles_ || hasSystemIcons_;
+        *effect = PickDropEffect(*effect, copy, hasFiles_, hasSystemIcons_);
+        if (ok && *effect != DROPEFFECT_NONE && onDrag_)
             onDrag_(true, copy);
         return S_OK;
     }
@@ -95,6 +124,7 @@ public:
     HRESULT __stdcall DragLeave() override
     {
         hasFiles_ = false;
+        hasSystemIcons_ = false;
         if (onDrag_)
             onDrag_(false, false);
         return S_OK;
@@ -104,42 +134,52 @@ public:
     {
         if (!effect)
             return E_INVALIDARG;
-        const bool okFiles = hasFiles_;
+        const bool okAny = hasFiles_ || hasSystemIcons_;
         const bool copy = (keyState & MK_CONTROL) != 0;
         hasFiles_ = false;
+        hasSystemIcons_ = false;
         if (onDrag_)
             onDrag_(false, false);
         *effect = DROPEFFECT_NONE;
-        if (!okFiles || !data || !host_ || !widget_)
+        if (!okAny || !data || !host_ || !widget_)
             return S_OK;
 
+        std::vector<DesktopSystemIcon> sysIcons = ExtractDesktopSystemIconsFromDataObject(data);
+        std::vector<std::wstring> paths;
         FORMATETC fe{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
         STGMEDIUM sm{};
-        if (FAILED(data->GetData(&fe, &sm)))
-            return S_OK;
-
-        std::vector<std::wstring> paths;
-        if (auto* drop = static_cast<HDROP>(GlobalLock(sm.hGlobal))) {
-            const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-            for (UINT i = 0; i < count && i < 256; ++i) {
-                const UINT len = DragQueryFileW(drop, i, nullptr, 0);
-                if (len == 0 || len > 4096)
-                    continue;
-                std::wstring path(len, L'\0');
-                if (DragQueryFileW(drop, i, path.data(), len + 1) == len)
-                    paths.push_back(std::move(path));
+        if (SUCCEEDED(data->GetData(&fe, &sm))) {
+            if (auto* drop = static_cast<HDROP>(GlobalLock(sm.hGlobal))) {
+                const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+                for (UINT i = 0; i < count && i < 256; ++i) {
+                    const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                    if (len == 0 || len > 4096)
+                        continue;
+                    std::wstring path(len, L'\0');
+                    if (DragQueryFileW(drop, i, path.data(), len + 1) == len)
+                        paths.push_back(std::move(path));
+                }
+                GlobalUnlock(sm.hGlobal);
             }
-            GlobalUnlock(sm.hGlobal);
+            ReleaseStgMedium(&sm);
         }
-        ReleaseStgMedium(&sm);
 
-        if (!paths.empty()) {
+        // Dropping Desktop "User's Files" also includes the user profile directory in CF_HDROP; never move it on disk.
+        if (std::ranges::find(sysIcons, DesktopSystemIcon::UserFiles) != sysIcons.end()) {
+            const std::wstring profileDir = UserProfileDir();
+            if (!profileDir.empty())
+                std::erase_if(paths, [&](const std::wstring& p) { return IsSamePath(p, profileDir); });
+        }
+
+        if (!paths.empty() || !sysIcons.empty()) {
+            const bool copyOnlyFiles = copy && !paths.empty() && sysIcons.empty();
             auto payload = std::make_unique<BoxDropPayload>();
             payload->widget = widget_;
             payload->paths = std::move(paths);
+            payload->systemIcons = std::move(sysIcons);
             payload->copy = copy;
             PostOwned(host_, WM_WIDGET_DROP_FILES, 0, std::move(payload));
-            *effect = copy ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+            *effect = copyOnlyFiles ? DROPEFFECT_COPY : DROPEFFECT_NONE;
         }
         return S_OK;
     }
@@ -149,6 +189,7 @@ private:
     void* widget_ = nullptr;
     DragCallback onDrag_;
     bool hasFiles_ = false;
+    bool hasSystemIcons_ = false;
 };
 
 } // namespace
@@ -282,6 +323,7 @@ void DesktopWidgets::RequestBoxLoad(Widget& w)
     job.managed = w.content.managed;
     if (job.managed)
         job.filterNames = w.content.managedItems;
+    job.systemIcons = w.content.systemIcons;
     job.sort = w.content.sortMode;
     job.iconPx = UINT(std::clamp(int(std::lround(kBoxIconDip * Scale())), 24, 96));
     EnqueueFileJob(std::move(job), &w);
@@ -315,10 +357,36 @@ void DesktopWidgets::FileWorker()
             payload->gen = job.gen;
             payload->folder = job.folder;
 
+            for (const BoxSystemIconEntry& se : job.systemIcons) {
+                if (fileCancel_.load(std::memory_order_relaxed))
+                    break;
+                BoxVisualItem v;
+                v.isSystemIcon = true;
+                v.systemIcon = se.icon;
+                v.name = DesktopSystemIconId(se.icon);
+                v.displayName = DesktopSystemIconDisplayName(se.icon);
+                const uint64_t stamp = (se.icon == DesktopSystemIcon::RecycleBin) ? RecycleBinIconStamp() : 0ULL;
+                const std::wstring cacheKey = std::wstring(L"sysicon:") + v.name;
+                const auto cached = iconCache.find(cacheKey);
+                if (cached != iconCache.end() && cached->second.modified == stamp && cached->second.iconPx == job.iconPx) {
+                    v.icon = cached->second.icon;
+                } else {
+                    IconImage loaded;
+                    if (LoadDesktopSystemIconImage(se.icon, int(job.iconPx), loaded) && !loaded.Empty())
+                        v.icon = std::make_shared<const IconImage>(std::move(loaded));
+                    if (iconCache.size() >= 512)
+                        iconCache.clear();
+                    iconCache[cacheKey] = CachedBoxIcon{stamp, 0, job.iconPx, v.icon};
+                }
+                if (v.icon)
+                    v.iconKey = L"sys:" + std::to_wstring(job.iconPx) + L":" + std::to_wstring(stamp) + L":" + v.name;
+                payload->items.push_back(std::move(v));
+            }
+
             const DWORD attrs = job.folder.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(job.folder.c_str());
             const bool dirOk = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
             if (!dirOk) {
-                payload->missing = !job.managed;
+                payload->missing = !job.managed && payload->items.empty();
                 payload->folderMissing = true;
             } else if (!job.managed || !job.filterNames.empty()) {
                 std::unordered_set<std::wstring> allowed;
@@ -370,6 +438,11 @@ void DesktopWidgets::FileWorker()
             continue;
         }
 
+        if (job.op == FileJob::Op::RefreshDesktop) {
+            RefreshDesktopShellView();
+            continue;
+        }
+
         auto done = std::make_unique<BoxOpDonePayload>();
         done->widget = job.widget;
         if (job.widget)
@@ -418,6 +491,10 @@ void DesktopWidgets::FileWorker()
                     ReturnFolderFilesToDesktop(job.folder, {}, job.removeEmptyFolder, &fileCancel_);
             }
             done->removeWidget = true;
+        } else if (job.op == FileJob::Op::EmptyRecycleBin) {
+            SHEmptyRecycleBinW(nullptr, nullptr, 0);
+            RefreshDesktopShellView();
+            done->refreshRecycleBoxes = true;
         }
         if (!fileCancel_.load(std::memory_order_relaxed))
             PostOwned(host_, WM_WIDGET_FILEOP_DONE, 0, std::move(done));
@@ -532,6 +609,17 @@ void DesktopWidgets::OnBoxFileOpDone(LPARAM lp)
         StartBoxWatch(*wd);
         RequestBoxLoad(*wd);
     }
+    if (done->refreshRecycleBoxes) {
+        for (auto& candidate : widgets_) {
+            if (candidate->removing || candidate->kind != WidgetKind::FileBox)
+                continue;
+            const bool already = std::ranges::find(done->refreshWidgets, candidate.get()) != done->refreshWidgets.end();
+            const bool hasBin =
+                std::ranges::any_of(candidate->content.systemIcons, [](const BoxSystemIconEntry& se) { return se.icon == DesktopSystemIcon::RecycleBin; });
+            if (!already && hasBin)
+                RequestBoxLoad(*candidate);
+        }
+    }
     if (savedAny)
         Save();
     EnsureBoxHoverWatch();
@@ -543,24 +631,10 @@ void DesktopWidgets::OnBoxDropFiles(LPARAM lp)
     auto* wd = static_cast<Widget*>(drop->widget);
     if (!Has(wd) || wd->removing || wd->kind != WidgetKind::FileBox)
         return;
-    QueueBoxTransfer(*wd, std::move(drop->paths), drop->copy);
-}
-
-void DesktopWidgets::MoveManagedItemsInstant(Widget& from, Widget& to, const std::vector<std::wstring>& names)
-{
-    if (from.removing || to.removing || !from.content.managed || !to.content.managed || names.empty())
-        return;
-    bool changed = false;
-    if (&from != &to && RemoveManagedNames(from.content.managedItems, names))
-        changed = true;
-    if (AppendUniqueManagedNames(to.content.managedItems, names))
-        changed = true;
-    if (!changed)
-        return;
-    Save();
-    if (&from != &to)
-        RequestBoxLoad(from);
-    RequestBoxLoad(to);
+    if (!drop->systemIcons.empty())
+        AddSystemIconsToBox(*wd, drop->systemIcons, !drop->copy);
+    if (!drop->paths.empty())
+        QueueBoxTransfer(*wd, std::move(drop->paths), drop->copy);
 }
 
 void DesktopWidgets::QueueBoxTransfer(Widget& w, std::vector<std::wstring> paths, bool copy, Widget* refreshSource)
@@ -623,42 +697,6 @@ void DesktopWidgets::QueueBoxTransfer(Widget& w, std::vector<std::wstring> paths
     EnqueueFileJob(std::move(job));
 }
 
-void DesktopWidgets::QueueBoxSingleOp(Widget& w, FileJob::Op op, std::wstring path)
-{
-    if (w.removing || path.empty())
-        return;
-    ++w.transferring;
-    EnsureBoxHoverWatch();
-    FileJob job;
-    job.op = op;
-    job.widget = &w;
-    job.removeName = FileNameOfPath(path);
-    job.singlePath = std::move(path);
-    EnqueueFileJob(std::move(job));
-}
-
-void DesktopWidgets::QueueBoxRecycle(Widget& w, std::wstring path) { QueueBoxSingleOp(w, FileJob::Op::Recycle, std::move(path)); }
-
-void DesktopWidgets::QueueBoxReturnToDesktop(Widget& w, std::wstring path)
-{
-    QueueBoxSingleOp(w, FileJob::Op::ReturnSingle, std::move(path));
-}
-
-void DesktopWidgets::QueueBoxReturnNamed(const std::wstring& folder, std::vector<std::wstring> names)
-{
-    if (folder.empty() || names.empty())
-        return;
-    const bool anyOtherUsingFolder = std::ranges::any_of(widgets_, [&](const auto& p) {
-        return !p->removing && p->kind == WidgetKind::FileBox && !p->content.folder.empty() && IsSamePath(p->content.folder, folder);
-    });
-    FileJob job;
-    job.op = FileJob::Op::ReturnNamed;
-    job.folder = folder;
-    job.filterNames = std::move(names);
-    job.removeEmptyFolder = !anyOtherUsingFolder;
-    EnqueueFileJob(std::move(job));
-}
-
 void DesktopWidgets::QueueBoxRemoveManaged(Widget& w)
 {
     if (w.kind != WidgetKind::FileBox) {
@@ -670,6 +708,7 @@ void DesktopWidgets::QueueBoxRemoveManaged(Widget& w)
     w.removing = true;
     const bool wasEdge = IsEdgeDrawer(w);
     TeardownFileBox(w);
+    ReleaseBoxSystemIcons(w);
     if (w.surface)
         w.surface->Hide(false);
     if (wasEdge)

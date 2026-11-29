@@ -1145,6 +1145,14 @@
   "Choose folder for File Box": "Dosya Kutusu için klasör seçin",
   "Compact box; drag files in, or drag to screen edge to hide": "Kompakt kutu; dosyaları sürükleyip düzenleyin, gizlemek için ekran kenarına taşıyın",
   "Shared Atrium Boxes folder; returns files to Desktop on exit or removal": "Ortak Atrium Boxes klasörü; çıkışta veya kutu kaldırıldığında dosyalar masaüstüne döner",
-  "Large box or external folder; dock at screen edges to auto-hide": "Büyük kutu veya harici klasör; otomatik gizlemek için ekran kenarına yerleştirin"
+  "Large box or external folder; dock at screen edges to auto-hide": "Büyük kutu veya harici klasör; otomatik gizlemek için ekran kenarına yerleştirin",
+  "System icons…": "Sistem simgeleri…",
+  "Collect desktop system icons": "Masaüstü sistem simgelerini topla",
+  "Empty Recycle Bin": "Geri Dönüşüm Kutusunu Boşalt",
+  "Remove from Box": "Kutudan Kaldır",
+  "This PC": "Bu Bilgisayar",
+  "Recycle Bin": "Geri Dönüşüm Kutusu",
+  "Control Panel": "Denetim Masası",
+  "User's Files": "Kullanıcı Dosyaları"
  }
 }

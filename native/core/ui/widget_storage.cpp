@@ -176,6 +176,25 @@ std::vector<std::wstring> ParseManagedItems(const json::JsonObject& e)
     return out;
 }
 
+std::vector<BoxSystemIconEntry> ParseSystemIcons(const json::JsonObject& e)
+{
+    std::vector<BoxSystemIconEntry> out;
+    if (!e.HasKey(L"systemIcons") || e.GetNamedValue(L"systemIcons").ValueType() != json::JsonValueType::Array)
+        return out;
+    for (const auto& sv : e.GetNamedArray(L"systemIcons")) {
+        if (sv.ValueType() != json::JsonValueType::Object)
+            continue;
+        const json::JsonObject so = sv.GetObject();
+        const auto parsed = ParseDesktopSystemIconId(std::wstring(so.GetNamedString(L"id", L"")));
+        if (!parsed.has_value())
+            continue;
+        if (std::ranges::any_of(out, [&](const BoxSystemIconEntry& cur) { return cur.icon == *parsed; }))
+            continue;
+        out.push_back(BoxSystemIconEntry{*parsed, so.GetNamedBoolean(L"hidDesktop", false)});
+    }
+    return out;
+}
+
 WidgetContent ParseWidgetContent(const json::JsonObject& e)
 {
     WidgetContent content;
@@ -191,6 +210,7 @@ WidgetContent ParseWidgetContent(const json::JsonObject& e)
     content.edgePosRatio = std::clamp(float(e.GetNamedNumber(L"edgePosRatio", 0.5)), 0.f, 1.f);
     content.stashedItems = ParseStashedItems(e);
     content.managedItems = ParseManagedItems(e);
+    content.systemIcons = ParseSystemIcons(e);
     return content;
 }
 
@@ -242,6 +262,16 @@ json::JsonObject SerializeWidget(WidgetKind kind, WidgetSize size, int col, int 
                     managedItems.Append(json::JsonValue::CreateStringValue(name));
             }
             e.SetNamedValue(L"managedItems", managedItems);
+        }
+        if (!c.systemIcons.empty()) {
+            json::JsonArray sysIcons;
+            for (const BoxSystemIconEntry& se : c.systemIcons) {
+                json::JsonObject so;
+                so.SetNamedValue(L"id", json::JsonValue::CreateStringValue(DesktopSystemIconId(se.icon)));
+                so.SetNamedValue(L"hidDesktop", json::JsonValue::CreateBooleanValue(se.hidDesktop));
+                sysIcons.Append(so);
+            }
+            e.SetNamedValue(L"systemIcons", sysIcons);
         }
     }
     if (!c.cities.empty()) {
@@ -569,9 +599,16 @@ void DesktopWidgets::MigrateLegacyManagedBoxes()
 void DesktopWidgets::StashManagedBoxesToDesktop()
 {
     bool anyChanged = false;
+    bool restoredAnySys = false;
     std::wstring managedRoot;
     for (auto& w : widgets_) {
-        if (w->kind != WidgetKind::FileBox || !w->content.managed || w->content.folder.empty())
+        if (w->kind != WidgetKind::FileBox)
+            continue;
+        for (const BoxSystemIconEntry& se : w->content.systemIcons) {
+            if (se.hidDesktop && SetDesktopSystemIconHidden(se.icon, false))
+                restoredAnySys = true;
+        }
+        if (!w->content.managed || w->content.folder.empty())
             continue;
         if (managedRoot.empty())
             managedRoot = w->content.folder;
@@ -598,13 +635,22 @@ void DesktopWidgets::StashManagedBoxesToDesktop()
         Save();
     if (!managedRoot.empty())
         RemoveEmptyBoxDirectory(managedRoot);
+    if (restoredAnySys)
+        RefreshDesktopShellView();
 }
 
 void DesktopWidgets::RestoreStashedBoxesFromDesktop()
 {
     bool anyChanged = false;
+    bool hidAnySys = false;
     for (auto& w : widgets_) {
-        if (w->kind != WidgetKind::FileBox || !w->content.managed || w->content.stashedItems.empty())
+        if (w->kind != WidgetKind::FileBox)
+            continue;
+        for (const BoxSystemIconEntry& se : w->content.systemIcons) {
+            if (se.hidDesktop && IsDesktopSystemIconVisibleOnDesktop(se.icon) && SetDesktopSystemIconHidden(se.icon, true))
+                hidAnySys = true;
+        }
+        if (!w->content.managed || w->content.stashedItems.empty())
             continue;
         const std::wstring root = AtriumBoxesRootDir();
         if (root.empty())
@@ -623,6 +669,8 @@ void DesktopWidgets::RestoreStashedBoxesFromDesktop()
     }
     if (anyChanged)
         Save();
+    if (hidAnySys)
+        RefreshDesktopShellView();
 }
 
 // ---- photos ------------------------------------------------------------------

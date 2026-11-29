@@ -1145,6 +1145,14 @@
   "Choose folder for File Box": "Выберите папку для контейнера",
   "Compact box; drag files in, or drag to screen edge to hide": "Компактный контейнер: перетащите файлы внутрь или к краю экрана для скрытия",
   "Shared Atrium Boxes folder; returns files to Desktop on exit or removal": "Общая папка Atrium Boxes; при выходе или удалении контейнера файлы вернутся на рабочий стол",
-  "Large box or external folder; dock at screen edges to auto-hide": "Большой контейнер или внешняя папка; можно закреплять у краёв экрана"
+  "Large box or external folder; dock at screen edges to auto-hide": "Большой контейнер или внешняя папка; можно закреплять у краёв экрана",
+  "System icons…": "Системные значки…",
+  "Collect desktop system icons": "Собрать системные значки с рабочего стола",
+  "Empty Recycle Bin": "Очистить корзину",
+  "Remove from Box": "Убрать из контейнера",
+  "This PC": "Этот компьютер",
+  "Recycle Bin": "Корзина",
+  "Control Panel": "Панель управления",
+  "User's Files": "Файлы пользователя"
  }
 }

@@ -345,6 +345,7 @@ void DesktopWidgets::RemoveNow(Widget& w)
         return;
     const bool wasEdge = IsEdgeDrawer(**it);
     TeardownFileBox(**it);
+    ReleaseBoxSystemIcons(**it);
     std::unique_ptr<Widget> gone = std::move(*it);
     widgets_.erase(it);
     if (gone->surface)
