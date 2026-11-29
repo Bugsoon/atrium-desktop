@@ -13,6 +13,7 @@
 #include "ui/glass_menu.h"
 #include "ui/widget_faces.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -44,6 +45,10 @@ public:
     void ReloadLanguage();
     // Adds a widget in the first free place; false when there is no room.
     bool Add(WidgetKind kind, WidgetSize size);
+    bool AddFileBox(WidgetSize size = WidgetSize::Medium, const std::wstring& title = {}, const std::wstring& folder = {}, bool managed = true,
+                    BoxCollapseMode mode = BoxCollapseMode::Rollup);
+    bool DrawerAutoAlign() const { return drawerAutoAlign_; }
+    void SetDrawerAutoAlign(bool on);
     void OnShellRestart();
     static bool ParseNames(const std::wstring& kind, const std::wstring& size, WidgetKind& outKind, WidgetSize& outSize);
 
@@ -96,7 +101,7 @@ private:
     LRESULT MouseActivate(const Widget& w, LPARAM lp) const;
     bool UpdateCursor(const Widget& w, LPARAM lp, LRESULT& r) const;
     bool Message(Widget& w, UINT m, WPARAM wp, LPARAM lp, LRESULT& r);
-    bool OnWindowPosChanging(WINDOWPOS* pos);
+    bool OnWindowPosChanging(const Widget& w, WINDOWPOS* pos);
     bool OnMouseWheel(Widget& w, WPARAM wp) const;
     bool OnMouseLeave(Widget& w) const;
     bool OnLButtonDown(Widget& w);
@@ -107,7 +112,7 @@ private:
     void Menu(Widget& w);
     void Activate(Widget& w);
     void Paint(Widget& w, Canvas& c);
-    static void PaintShadow(Canvas& c, D2D1_RECT_F face);
+    static void PaintShadow(Canvas& c, D2D1_RECT_F face, float radius = kWidgetRadius);
     // Notes and reminders: a click starts typing, keys edit, losing the focus ends it.
     void Click(Widget& w, POINT content);
     void StartEdit(Widget& w, int item);
@@ -125,6 +130,57 @@ private:
     void LoadPhoto(Widget& w, bool another);
     void PhotoWorker();
     void SampleSystem();
+    // File boxes and screen-edge drawers.
+    static bool IsEdgeDrawer(const Widget& w);
+    void UpdateBoxDragVisual(Widget* w, bool over, bool copy);
+    void InitFileBox(Widget& w, bool startExpanded = false);
+    void TeardownFileBox(Widget& w);
+    void RebuildWidgetSurface(Widget& w);
+    void LayoutEdgeDrawers(bool animate = false);
+    void ApplyFileBoxGeometry(Widget& w, bool animating = false);
+    void RequestBoxLoad(Widget& w);
+    void OnBoxFilesReady(LPARAM lp);
+    void OnBoxWatchNotify(Widget* w);
+    void OnBoxFileOpDone(LPARAM lp);
+    void OnBoxDropFiles(LPARAM lp);
+    void FileWorker();
+    void QueueBoxTransfer(Widget& w, std::vector<std::wstring> paths, bool copy, Widget* refreshSource = nullptr);
+    void QueueBoxRecycle(Widget& w, std::wstring path);
+    void QueueBoxReturnToDesktop(Widget& w, std::wstring path);
+    void QueueBoxRemoveManaged(Widget& w, bool returnToDesktop);
+    void SetBoxCollapseMode(Widget& w, BoxCollapseMode mode);
+    void SetBoxExpand(Widget& w, bool expanded, bool immediate = false);
+    void CollapseSiblingDrawers(const Widget& active);
+    void TickBoxAnimations();
+    void TickBoxHoverTimers();
+    void EnsureBoxHoverWatch();
+    void FlushBoxWatchDirty();
+    void UpdateDrawerGameVisibility();
+    bool HandleFileBoxMouseMove(Widget& w, POINT screen);
+    bool HandleFileBoxMouseLeave(Widget& w);
+    bool HandleFileBoxWheel(Widget& w, WPARAM wp);
+    bool HandleFileBoxClick(Widget& w, POINT content);
+    bool HandleFileBoxDblClick(Widget& w, POINT content);
+    bool HandleFileBoxFinishDrag(Widget& w);
+    void ShowFileBoxMenu(Widget& w, POINT screenPt);
+    void ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT screenPt);
+    void PickBoxFolder(Widget& w);
+    void ConfirmRemoveFileBox(Widget& w, POINT at);
+
+    struct FileJob {
+        enum class Op { Load, Transfer, Recycle, ReturnSingle, ReturnAndRemove };
+        Op op = Op::Load;
+        void* widget = nullptr;
+        void* refreshSource = nullptr;
+        unsigned gen = 0;
+        std::wstring folder;
+        BoxSortMode sort = BoxSortMode::Name;
+        UINT iconPx = 48;
+        std::vector<std::wstring> paths;
+        std::wstring singlePath;
+        bool copy = false;
+        bool returnToDesktop = false;
+    };
 
     struct PhotoJob {
         std::wstring current;
@@ -163,6 +219,15 @@ private:
     std::deque<PhotoJob> photoJobs_;
     bool photoStop_ = false;
     std::thread photoWorker_;
+    bool oleReady_ = false;
+    bool drawerAutoAlign_ = true;
+    unsigned filesGen_ = 0;
+    std::mutex fileMu_;
+    std::condition_variable fileCv_;
+    std::deque<FileJob> fileJobs_;
+    bool fileStop_ = false;
+    std::atomic<bool> fileCancel_{false};
+    std::thread fileWorker_;
     bool restackPosted_ = false;
     bool wasShowDesktop_ = false;
     ULONGLONG lastRestackLog_ = 0;

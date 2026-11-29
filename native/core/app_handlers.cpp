@@ -202,7 +202,7 @@ void HandleStatusMessage(LPARAM l)
 
 LRESULT HandleAddWidgetMessage(WPARAM w, LPARAM l)
 {
-    const bool valid = w <= WPARAM(WidgetKind::Network) && l >= 0 && l <= LPARAM(WidgetSize::Large);
+    const bool valid = w <= WPARAM(WidgetKind::FileBox) && l >= 0 && l <= LPARAM(WidgetSize::Large);
     return valid && g_app.widgetsOn && g_app.widgets->Add(WidgetKind(w), WidgetSize(l)) ? 1 : 0;
 }
 

@@ -410,6 +410,10 @@ AppMenuEnv MenuEnv()
         SetBarModule,
         SetWidgetsModule,
         SetStageManager,
+        [] {
+            if (g_app.widgets && g_app.widgetsOn)
+                g_app.widgets->AddFileBox();
+        },
     };
 }
 

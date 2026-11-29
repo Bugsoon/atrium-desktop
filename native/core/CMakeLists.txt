@@ -97,6 +97,7 @@ add_library(atrium_core_lib STATIC
     shell/shell_launch.cpp
     shell/jump_list.cpp
     shell/folder_stacks.cpp
+    shell/file_box_fs.cpp
     shell/wechat_source.cpp
     shell/wechat_open.cpp
     shell/feishu_source.cpp
@@ -152,6 +153,10 @@ add_library(atrium_core_lib STATIC
     ui/widget_calendar_face.cpp
     ui/widget_weather_face.cpp
     ui/widget_network_face.cpp
+    ui/widget_filebox_face.cpp
+    ui/widget_filebox.cpp
+    ui/widget_filebox_drawer.cpp
+    ui/widget_filebox_menu.cpp
     shell/notification_listener.cpp
     shell/usb_volume.cpp
     render/bar_painter.cpp

@@ -32,5 +32,6 @@ void PaintCalendarFace(Canvas& c, WidgetSize size, const WidgetWorld& w, const W
 void PaintWeatherFace(Canvas& c, WidgetSize size, const WidgetWorld& world, const WidgetPal& p, float fw, float fh);
 std::pair<uint32_t, uint32_t> WeatherSkyFace(const Weather& w);
 void PaintNetworkFace(Canvas& c, WidgetSize size, const WidgetWorld& w, const WidgetPal& p, float fw, float fh);
+void PaintFileBoxFace(Canvas& c, WidgetSize size, const WidgetContent& content, const WidgetPal& p, float fw, float fh, std::vector<WidgetHit>& hits);
 
 } // namespace atrium

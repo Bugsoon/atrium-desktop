@@ -30,10 +30,10 @@ struct KindName {
     const wchar_t* name;
 };
 
-const KindName kKinds[] = {{WidgetKind::Clock, L"clock"},         {WidgetKind::Calendar, L"calendar"}, {WidgetKind::Battery, L"battery"},
-                           {WidgetKind::Digital, L"digital"},     {WidgetKind::System, L"system"},     {WidgetKind::Notes, L"notes"},
-                           {WidgetKind::Reminders, L"reminders"}, {WidgetKind::Photos, L"photos"},     {WidgetKind::Weather, L"weather"},
-                           {WidgetKind::Bluetooth, L"bluetooth"}, {WidgetKind::Network, L"network"}};
+const KindName kKinds[] = {{WidgetKind::Clock, L"clock"},         {WidgetKind::Calendar, L"calendar"},   {WidgetKind::Battery, L"battery"},
+                           {WidgetKind::Digital, L"digital"},     {WidgetKind::System, L"system"},       {WidgetKind::Notes, L"notes"},
+                           {WidgetKind::Reminders, L"reminders"}, {WidgetKind::Photos, L"photos"},       {WidgetKind::Weather, L"weather"},
+                           {WidgetKind::Bluetooth, L"bluetooth"}, {WidgetKind::Network, L"network"},     {WidgetKind::FileBox, L"filebox"}};
 
 } // namespace
 
@@ -119,6 +119,12 @@ WidgetContent ParseWidgetContent(const json::JsonObject& e)
     content.folder = e.GetNamedString(L"folder", L"");
     content.cities = ParseCityList(e);
     content.items = ParseReminderItems(e);
+    content.title = ClampText(std::wstring(e.GetNamedString(L"title", L"")), kMaxBoxTitle);
+    content.managed = e.GetNamedBoolean(L"managed", true);
+    content.collapseMode = ParseBoxCollapseMode(std::wstring(e.GetNamedString(L"collapseMode", L"rollup")));
+    content.sortMode = ParseBoxSortMode(std::wstring(e.GetNamedString(L"sortMode", L"name")));
+    content.edgeOrder = int(e.GetNamedNumber(L"edgeOrder", 0));
+    content.edgePosRatio = std::clamp(float(e.GetNamedNumber(L"edgePosRatio", 0.5)), 0.f, 1.f);
     return content;
 }
 
@@ -143,8 +149,17 @@ json::JsonObject SerializeWidget(WidgetKind kind, WidgetSize size, int col, int 
         }
         e.SetNamedValue(L"items", items);
     }
-    if (kind == WidgetKind::Photos && !c.folder.empty())
+    if ((kind == WidgetKind::Photos || kind == WidgetKind::FileBox) && !c.folder.empty())
         e.SetNamedValue(L"folder", json::JsonValue::CreateStringValue(c.folder));
+    if (kind == WidgetKind::FileBox) {
+        if (!c.title.empty())
+            e.SetNamedValue(L"title", json::JsonValue::CreateStringValue(c.title));
+        e.SetNamedValue(L"managed", json::JsonValue::CreateBooleanValue(c.managed));
+        e.SetNamedValue(L"collapseMode", json::JsonValue::CreateStringValue(BoxCollapseModeName(c.collapseMode)));
+        e.SetNamedValue(L"sortMode", json::JsonValue::CreateStringValue(BoxSortModeName(c.sortMode)));
+        e.SetNamedValue(L"edgeOrder", json::JsonValue::CreateNumberValue(c.edgeOrder));
+        e.SetNamedValue(L"edgePosRatio", json::JsonValue::CreateNumberValue(c.edgePosRatio));
+    }
     if (!c.cities.empty()) {
         json::JsonArray cities;
         for (const std::wstring& city : c.cities)
@@ -308,8 +323,8 @@ bool DesktopWidgets::Fits(int col, int row, WidgetSize size, const Widget* excep
     if (col < 0 || row < 0 || col + WidgetCols(size) > Cols() || row + WidgetRows(size) > Rows())
         return false;
     return std::ranges::none_of(widgets_, [&](const auto& w) {
-        return w.get() != except && col < w->col + WidgetCols(w->size) && w->col < col + WidgetCols(size) && row < w->row + WidgetRows(w->size) &&
-               w->row < row + WidgetRows(size);
+        return w.get() != except && !IsEdgeDrawer(*w) && col < w->col + WidgetCols(w->size) && w->col < col + WidgetCols(size) &&
+               row < w->row + WidgetRows(w->size) && w->row < row + WidgetRows(size);
     });
 }
 
@@ -336,6 +351,10 @@ bool DesktopWidgets::AddLoadedWidget(WidgetKind kind, WidgetSize size, int col, 
 {
     if (!WidgetSupports(kind, size))
         size = WidgetSize::Small;
+    if (kind == WidgetKind::FileBox && IsEdgeDrawerMode(content.collapseMode)) {
+        Create(kind, size, col, row).content = content;
+        return true;
+    }
     if (!Fits(col, row, size, nullptr) && !FreeCellNear(float(col), float(row), size, nullptr, col, row))
         return false; // no room left on this screen
     Create(kind, size, col, row).content = content;
@@ -347,6 +366,7 @@ bool DesktopWidgets::LoadFromJson(const std::wstring& text)
     json::JsonObject o{nullptr};
     if (!json::JsonObject::TryParse(text, o) || !o.HasKey(L"widgets") || o.GetNamedValue(L"widgets").ValueType() != json::JsonValueType::Array)
         return false;
+    drawerAutoAlign_ = o.GetNamedBoolean(L"drawerAutoAlign", true);
     for (const auto& v : o.GetNamedArray(L"widgets")) {
         if (v.ValueType() != json::JsonValueType::Object)
             continue;
@@ -395,6 +415,7 @@ void DesktopWidgets::Save() const
         if (json::JsonObject e{nullptr}; json::JsonObject::TryParse(s, e))
             list.Append(e);
     json::JsonObject o;
+    o.SetNamedValue(L"drawerAutoAlign", json::JsonValue::CreateBooleanValue(drawerAutoAlign_));
     o.SetNamedValue(L"widgets", list);
     if (!WriteTextFile(LayoutPath(), std::wstring(o.Stringify())))
         Log(L"widgets: could not save the layout");

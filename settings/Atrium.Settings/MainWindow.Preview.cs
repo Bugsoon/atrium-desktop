@@ -657,6 +657,8 @@ public sealed partial class MainWindow
         {
             if (e is not JsonObject o) continue;
             string kind = (string?)o["kind"] ?? "", size = (string?)o["size"] ?? "small";
+            string collapseMode = (string?)o["collapseMode"] ?? "";
+            if (kind == "filebox" && collapseMode.StartsWith("edge-", StringComparison.Ordinal)) continue;
             int col = (int?)(double?)o["col"] ?? 0, row = (int?)(double?)o["row"] ?? 0;
             IReadOnlyList<string> cities = o["cities"] is JsonArray a ? [.. a.Select(c => c is JsonValue v && v.TryGetValue(out string? s) ? s : "")] : [];
             if (kind.Length > 0) yield return (kind, size, col, row, cities);

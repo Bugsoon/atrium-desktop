@@ -260,3 +260,8 @@ add_executable(desktop_agent_races_tests desktop_agent_races.cpp)
 target_link_libraries(desktop_agent_races_tests PRIVATE atrium_core_lib)
 add_test(NAME desktop_agent_races COMMAND desktop_agent_races_tests)
 set_tests_properties(desktop_agent_races PROPERTIES TIMEOUT 25)
+
+add_executable(widget_filebox_tests widget_filebox.cpp)
+target_link_libraries(widget_filebox_tests PRIVATE atrium_core_lib)
+add_test(NAME widget_filebox COMMAND widget_filebox_tests)
+set_tests_properties(widget_filebox PROPERTIES TIMEOUT 25)

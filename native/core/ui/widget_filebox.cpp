@@ -1,0 +1,543 @@
+// FileBox runtime: OLE drop target, background folder/icon worker, rollup & screen-edge drawer state machine, drag-snap, and inline interactions.
+
+#include "ui/widget_internal.h"
+
+#include "localization.h"
+#include "log.h"
+#include "shell/shell_icon.h"
+#include "../posted.h"
+
+#include <shellapi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace atrium {
+
+using namespace widget_detail;
+
+namespace {
+
+bool IsImageFileExt(std::wstring_view ext)
+{
+    static constexpr const wchar_t* kImageExts[] = {L".png", L".jpg", L".jpeg", L".webp", L".bmp", L".gif", L".heic", L".tif", L".tiff", L".ico"};
+    for (const wchar_t* candidate : kImageExts) {
+        if (ext == candidate)
+            return true;
+    }
+    return false;
+}
+
+struct BoxFilesPayload {
+    void* widget = nullptr;
+    unsigned gen = 0;
+    std::wstring folder;
+    bool missing = false;
+    std::vector<BoxVisualItem> items;
+};
+
+struct BoxOpDonePayload {
+    void* widget = nullptr;
+    bool removeWidget = false;
+    std::vector<void*> refreshWidgets;
+};
+
+struct BoxDropPayload {
+    void* widget = nullptr;
+    std::vector<std::wstring> paths;
+    bool copy = false;
+};
+
+class BoxDropTarget : public winrt::implements<BoxDropTarget, IDropTarget> {
+public:
+    using DragCallback = std::function<void(bool, bool)>;
+    BoxDropTarget(HWND host, void* widget, DragCallback onDrag) : host_(host), widget_(widget), onDrag_(std::move(onDrag)) {}
+    void Detach()
+    {
+        host_ = nullptr;
+        widget_ = nullptr;
+        onDrag_ = nullptr;
+    }
+
+    HRESULT __stdcall DragEnter(IDataObject* data, DWORD keyState, POINTL, DWORD* effect) override
+    {
+        if (!effect)
+            return E_INVALIDARG;
+        FORMATETC fe{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        hasFiles_ = data && data->QueryGetData(&fe) == S_OK;
+        const bool copy = (keyState & MK_CONTROL) != 0;
+        *effect = hasFiles_ ? (copy ? DROPEFFECT_COPY : DROPEFFECT_MOVE) : DROPEFFECT_NONE;
+        if (hasFiles_ && onDrag_)
+            onDrag_(true, copy);
+        return S_OK;
+    }
+
+    HRESULT __stdcall DragOver(DWORD keyState, POINTL, DWORD* effect) override
+    {
+        if (!effect)
+            return E_INVALIDARG;
+        const bool copy = (keyState & MK_CONTROL) != 0;
+        *effect = hasFiles_ ? (copy ? DROPEFFECT_COPY : DROPEFFECT_MOVE) : DROPEFFECT_NONE;
+        if (hasFiles_ && onDrag_)
+            onDrag_(true, copy);
+        return S_OK;
+    }
+
+    HRESULT __stdcall DragLeave() override
+    {
+        hasFiles_ = false;
+        if (onDrag_)
+            onDrag_(false, false);
+        return S_OK;
+    }
+
+    HRESULT __stdcall Drop(IDataObject* data, DWORD keyState, POINTL, DWORD* effect) override
+    {
+        if (!effect)
+            return E_INVALIDARG;
+        const bool okFiles = hasFiles_;
+        const bool copy = (keyState & MK_CONTROL) != 0;
+        hasFiles_ = false;
+        if (onDrag_)
+            onDrag_(false, false);
+        *effect = DROPEFFECT_NONE;
+        if (!okFiles || !data || !host_ || !widget_)
+            return S_OK;
+
+        FORMATETC fe{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM sm{};
+        if (FAILED(data->GetData(&fe, &sm)))
+            return S_OK;
+
+        std::vector<std::wstring> paths;
+        if (auto* drop = static_cast<HDROP>(GlobalLock(sm.hGlobal))) {
+            const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+            for (UINT i = 0; i < count && i < 256; ++i) {
+                const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                if (len == 0 || len > 4096)
+                    continue;
+                std::wstring path(len, L'\0');
+                if (DragQueryFileW(drop, i, path.data(), len + 1) == len)
+                    paths.push_back(std::move(path));
+            }
+            GlobalUnlock(sm.hGlobal);
+        }
+        ReleaseStgMedium(&sm);
+
+        if (!paths.empty()) {
+            auto payload = std::make_unique<BoxDropPayload>();
+            payload->widget = widget_;
+            payload->paths = std::move(paths);
+            payload->copy = copy;
+            PostOwned(host_, WM_WIDGET_DROP_FILES, 0, std::move(payload));
+            *effect = copy ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+private:
+    HWND host_ = nullptr;
+    void* widget_ = nullptr;
+    DragCallback onDrag_;
+    bool hasFiles_ = false;
+};
+
+} // namespace
+
+void DesktopWidgets::UpdateBoxDragVisual(Widget* wd, bool over, bool copy)
+{
+    if (!Has(wd) || wd->kind != WidgetKind::FileBox || !wd->surface)
+        return;
+    const bool changed = wd->content.boxDragOver != over || wd->content.boxDragCopy != copy;
+    wd->content.boxDragOver = over;
+    wd->content.boxDragCopy = copy;
+    if (over) {
+        wd->pendingCollapse = false;
+        wd->pendingExpand = false;
+        if (wd->content.collapseMode != BoxCollapseMode::None && wd->expandTarget < 0.5f) {
+            if (IsEdgeDrawer(*wd))
+                CollapseSiblingDrawers(*wd);
+            SetBoxExpand(*wd, true);
+        }
+    } else if (wd->content.collapseMode != BoxCollapseMode::None) {
+        wd->pendingCollapse = true;
+        wd->hoverChangeAt = GetTickCount64();
+        SetTimer(host_, kBoxHoverTimer, 40, nullptr);
+    }
+    if (changed)
+        wd->surface->Invalidate();
+}
+
+void DesktopWidgets::InitFileBox(Widget& w, bool startExpanded)
+{
+    TeardownFileBox(w);
+    if (w.kind != WidgetKind::FileBox)
+        return;
+
+    if (w.content.title.empty())
+        w.content.title = w.content.folder.empty() ? Tr(L"File Box") : FileNameOfPath(w.content.folder);
+
+    if (w.content.folder.empty() && w.content.managed)
+        w.content.folder = EnsureManagedBoxDir(w.content.title);
+
+    const bool openNow = w.content.collapseMode == BoxCollapseMode::None || startExpanded;
+    w.content.boxExpandT = openNow ? 1.f : 0.f;
+    w.expandTarget = openNow ? 1.f : 0.f;
+    w.expandFrom = w.content.boxExpandT;
+    w.expandStartMs = 0.0;
+    w.pendingExpand = false;
+    w.pendingCollapse = false;
+    w.drawerHiddenForGame = false;
+    w.waitEdgeLeave = false;
+    w.drawerHostMode = IsEdgeDrawer(w) && openNow;
+    w.lastDrawerOpacity = w.drawerHostMode ? 1.f : (IsEdgeDrawer(w) ? 0.f : 1.f);
+
+    if (w.surface && w.surface->Hwnd() && oleReady_) {
+        Widget* wp = &w;
+        auto drop = winrt::make_self<BoxDropTarget>(host_, wp, [this, wp](bool over, bool copy) { UpdateBoxDragVisual(wp, over, copy); });
+        if (SUCCEEDED(RegisterDragDrop(w.surface->Hwnd(), drop.get())))
+            w.dropTarget = drop.as<IDropTarget>();
+    }
+
+    if (!w.content.folder.empty()) {
+        Widget* wp = &w;
+        HWND host = host_;
+        w.watch = std::make_unique<FileBoxWatch>();
+        w.watch->Start(w.content.folder, [host, wp]() { PostMessageW(host, WM_WIDGET_WATCH, 0, reinterpret_cast<LPARAM>(wp)); });
+    }
+    EnsureBoxHoverWatch();
+    RequestBoxLoad(w);
+}
+
+void DesktopWidgets::TeardownFileBox(Widget& w)
+{
+    if (w.dropTarget) {
+        if (w.surface && w.surface->Hwnd())
+            RevokeDragDrop(w.surface->Hwnd());
+        w.dropTarget = nullptr;
+    }
+    if (w.watch) {
+        w.watch->Stop();
+        w.watch.reset();
+    }
+}
+
+void DesktopWidgets::RebuildWidgetSurface(Widget& w)
+{
+    TeardownFileBox(w);
+    if (w.surface) {
+        w.surface->Hide(false);
+        w.surface.reset();
+    }
+    const bool drawer = IsEdgeDrawer(w);
+    w.surface = std::make_unique<Surface>(instance_, L"Atrium Widget", Editable(w.kind), 14.f, true);
+    w.surface->SetRadius(kWidgetRadius);
+    w.surface->SetGlassless(drawer ? !w.drawerHostMode || material_ == WidgetMaterial::Color : material_ == WidgetMaterial::Color);
+    w.surface->paint = [this, &w](Canvas& c) { Paint(w, c); };
+    w.surface->message = [this, &w](UINT m, WPARAM wp2, LPARAM lp, LRESULT& r) { return Message(w, m, wp2, lp, r); };
+    InitFileBox(w, w.expandTarget > 0.5f);
+}
+
+void DesktopWidgets::RequestBoxLoad(Widget& w)
+{
+    if (w.kind != WidgetKind::FileBox)
+        return;
+    const unsigned gen = ++filesGen_;
+    w.filesGen = gen;
+    FileJob job;
+    job.op = FileJob::Op::Load;
+    job.widget = &w;
+    job.gen = gen;
+    job.folder = w.content.folder;
+    job.sort = w.content.sortMode;
+    job.iconPx = UINT(std::clamp(int(std::lround(kBoxIconDip * Scale())), 24, 96));
+
+    if (!fileWorker_.joinable()) {
+        fileStop_ = false;
+        fileCancel_.store(false, std::memory_order_relaxed);
+        fileWorker_ = std::thread([this]() { FileWorker(); });
+    }
+    {
+        std::lock_guard g(fileMu_);
+        std::erase_if(fileJobs_, [&](const FileJob& j) { return j.op == FileJob::Op::Load && j.widget == job.widget; });
+        fileJobs_.push_back(std::move(job));
+    }
+    fileCv_.notify_one();
+}
+
+void DesktopWidgets::FileWorker()
+{
+    struct CachedBoxIcon {
+        uint64_t modified = 0;
+        uint64_t size = 0;
+        UINT iconPx = 0;
+        std::shared_ptr<const IconImage> icon;
+    };
+    std::unordered_map<std::wstring, CachedBoxIcon> iconCache;
+
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    for (;;) {
+        FileJob job;
+        {
+            std::unique_lock lock(fileMu_);
+            fileCv_.wait(lock, [&] { return fileStop_ || !fileJobs_.empty(); });
+            if (fileStop_)
+                break;
+            job = std::move(fileJobs_.front());
+            fileJobs_.pop_front();
+        }
+
+        if (job.op == FileJob::Op::Load) {
+            auto payload = std::make_unique<BoxFilesPayload>();
+            payload->widget = job.widget;
+            payload->gen = job.gen;
+            payload->folder = job.folder;
+
+            const DWORD attrs = job.folder.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(job.folder.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                payload->missing = true;
+            } else {
+                const std::vector<BoxFileEntry> entries = EnumerateBoxFolder(job.folder, job.sort);
+                payload->items.reserve(entries.size());
+                for (const BoxFileEntry& e : entries) {
+                    if (fileCancel_.load(std::memory_order_relaxed))
+                        break;
+                    BoxVisualItem v;
+                    v.name = e.name;
+                    v.displayName = e.displayName;
+                    v.fullPath = e.fullPath;
+                    v.isDir = e.isDir;
+                    v.isShortcut = e.isShortcut;
+
+                    const std::wstring cacheKey = NormalizePathCompare(e.fullPath);
+                    const auto cached = iconCache.find(cacheKey);
+                    if (cached != iconCache.end() && cached->second.modified == e.modified && cached->second.size == e.size &&
+                        cached->second.iconPx == job.iconPx) {
+                        v.icon = cached->second.icon;
+                    } else {
+                        IconImage loaded;
+                        if (LoadShellImage(e.fullPath, job.iconPx, loaded, !e.isDir && IsImageFileExt(e.extension)) && !loaded.Empty()) {
+                            ApplySquircleMaskIfFullBleed(loaded);
+                            v.icon = std::make_shared<const IconImage>(std::move(loaded));
+                        }
+                        if (iconCache.size() >= 512)
+                            iconCache.clear();
+                        iconCache[cacheKey] = CachedBoxIcon{e.modified, e.size, job.iconPx, v.icon};
+                    }
+                    if (v.icon)
+                        v.iconKey = L"box:" + std::to_wstring(job.iconPx) + L":" + std::to_wstring(e.modified) + L":" + e.fullPath;
+                    payload->items.push_back(std::move(v));
+                }
+            }
+            if (!fileCancel_.load(std::memory_order_relaxed))
+                PostOwned(host_, WM_WIDGET_FILES, 0, std::move(payload));
+            continue;
+        }
+
+        auto done = std::make_unique<BoxOpDonePayload>();
+        done->widget = job.widget;
+        if (job.widget)
+            done->refreshWidgets.push_back(job.widget);
+        if (job.refreshSource && job.refreshSource != job.widget)
+            done->refreshWidgets.push_back(job.refreshSource);
+
+        if (job.op == FileJob::Op::Transfer) {
+            const BoxTransferResult res = TransferFilesToFolder(job.paths, job.folder, job.copy, &fileCancel_);
+            Log(L"filebox: %s %d/%zu item(s) (failed %d) -> %s", job.copy ? L"copy" : L"move", res.succeeded, job.paths.size(), res.failed,
+                job.folder.c_str());
+        } else if (job.op == FileJob::Op::Recycle) {
+            RecycleFile(job.singlePath, &fileCancel_);
+        } else if (job.op == FileJob::Op::ReturnSingle) {
+            const std::wstring desktop = UserDesktopDir();
+            if (!desktop.empty())
+                TransferFilesToFolder({job.singlePath}, desktop, false, &fileCancel_);
+        } else if (job.op == FileJob::Op::ReturnAndRemove) {
+            if (job.returnToDesktop)
+                ReturnFolderFilesToDesktop(job.folder, {}, true, &fileCancel_);
+            done->removeWidget = true;
+        }
+        if (!fileCancel_.load(std::memory_order_relaxed))
+            PostOwned(host_, WM_WIDGET_FILEOP_DONE, 0, std::move(done));
+    }
+    if (SUCCEEDED(comHr))
+        CoUninitialize();
+}
+
+void DesktopWidgets::OnBoxFilesReady(LPARAM lp)
+{
+    auto payload = TakePosted<BoxFilesPayload>(lp);
+    auto* wd = static_cast<Widget*>(payload->widget);
+    if (!Has(wd) || wd->kind != WidgetKind::FileBox || payload->gen != wd->filesGen)
+        return;
+
+    if (wd->surface) {
+        std::unordered_set<std::wstring> keepKeys;
+        keepKeys.reserve(payload->items.size());
+        for (const auto& item : payload->items) {
+            if (!item.iconKey.empty())
+                keepKeys.insert(item.iconKey);
+        }
+        for (const auto& old : wd->content.boxItems) {
+            if (!old.iconKey.empty() && !keepKeys.contains(old.iconKey))
+                wd->surface->ForgetImage(old.iconKey);
+        }
+    }
+    if (wd->transferring == 0)
+        wd->watchDirty = false;
+    wd->content.boxItems = std::move(payload->items);
+    wd->content.boxMissing = payload->missing;
+    wd->content.boxLoaded = true;
+    wd->content.boxHoverItem = -1;
+    const FileBoxGridMetrics m = ComputeFileBoxGrid(WidgetWidth(wd->size), WidgetHeight(wd->size), wd->content.boxItems.size(),
+                                                      !IsEdgeDrawer(*wd), wd->content.boxDragOver);
+    wd->content.scroll = std::clamp(wd->content.scroll, 0.f, m.scrollMax);
+    if (wd->surface)
+        wd->surface->Invalidate();
+}
+
+void DesktopWidgets::OnBoxWatchNotify(Widget* w)
+{
+    if (!Has(w) || w->kind != WidgetKind::FileBox)
+        return;
+    w->watchDirty = true;
+    if (w->transferring == 0)
+        SetTimer(host_, kBoxWatchTimer, 180, nullptr);
+}
+
+void DesktopWidgets::FlushBoxWatchDirty()
+{
+    KillTimer(host_, kBoxWatchTimer);
+    for (auto& w : widgets_) {
+        if (w->kind == WidgetKind::FileBox && w->watchDirty && w->transferring == 0) {
+            w->watchDirty = false;
+            RequestBoxLoad(*w);
+        }
+    }
+}
+
+void DesktopWidgets::OnBoxFileOpDone(LPARAM lp)
+{
+    auto done = TakePosted<BoxOpDonePayload>(lp);
+    for (void* p : done->refreshWidgets) {
+        auto* wd = static_cast<Widget*>(p);
+        if (Has(wd) && wd->kind == WidgetKind::FileBox) {
+            wd->transferring = std::max(0, wd->transferring - 1);
+            wd->watchDirty = false;
+            if (!done->removeWidget)
+                RequestBoxLoad(*wd);
+        }
+    }
+    EnsureBoxHoverWatch();
+    if (done->removeWidget) {
+        auto* wd = static_cast<Widget*>(done->widget);
+        if (Has(wd))
+            RemoveNow(*wd);
+    }
+}
+
+void DesktopWidgets::OnBoxDropFiles(LPARAM lp)
+{
+    auto drop = TakePosted<BoxDropPayload>(lp);
+    auto* wd = static_cast<Widget*>(drop->widget);
+    if (!Has(wd) || wd->kind != WidgetKind::FileBox)
+        return;
+    QueueBoxTransfer(*wd, std::move(drop->paths), drop->copy);
+}
+
+void DesktopWidgets::QueueBoxTransfer(Widget& w, std::vector<std::wstring> paths, bool copy, Widget* refreshSource)
+{
+    if (paths.empty() || w.content.folder.empty())
+        return;
+    if (!fileWorker_.joinable()) {
+        fileStop_ = false;
+        fileCancel_.store(false, std::memory_order_relaxed);
+        fileWorker_ = std::thread([this]() { FileWorker(); });
+    }
+    ++w.transferring;
+    if (refreshSource && refreshSource != &w)
+        ++refreshSource->transferring;
+    EnsureBoxHoverWatch();
+    FileJob job;
+    job.op = FileJob::Op::Transfer;
+    job.widget = &w;
+    job.refreshSource = refreshSource;
+    job.folder = w.content.folder;
+    job.paths = std::move(paths);
+    job.copy = copy;
+    {
+        std::lock_guard g(fileMu_);
+        fileJobs_.push_back(std::move(job));
+    }
+    fileCv_.notify_one();
+}
+
+void DesktopWidgets::QueueBoxRecycle(Widget& w, std::wstring path)
+{
+    if (path.empty())
+        return;
+    if (!fileWorker_.joinable()) {
+        fileStop_ = false;
+        fileCancel_.store(false, std::memory_order_relaxed);
+        fileWorker_ = std::thread([this]() { FileWorker(); });
+    }
+    ++w.transferring;
+    EnsureBoxHoverWatch();
+    FileJob job;
+    job.op = FileJob::Op::Recycle;
+    job.widget = &w;
+    job.singlePath = std::move(path);
+    {
+        std::lock_guard g(fileMu_);
+        fileJobs_.push_back(std::move(job));
+    }
+    fileCv_.notify_one();
+}
+
+void DesktopWidgets::QueueBoxReturnToDesktop(Widget& w, std::wstring path)
+{
+    if (path.empty())
+        return;
+    if (!fileWorker_.joinable()) {
+        fileStop_ = false;
+        fileCancel_.store(false, std::memory_order_relaxed);
+        fileWorker_ = std::thread([this]() { FileWorker(); });
+    }
+    ++w.transferring;
+    EnsureBoxHoverWatch();
+    FileJob job;
+    job.op = FileJob::Op::ReturnSingle;
+    job.widget = &w;
+    job.singlePath = std::move(path);
+    {
+        std::lock_guard g(fileMu_);
+        fileJobs_.push_back(std::move(job));
+    }
+    fileCv_.notify_one();
+}
+
+void DesktopWidgets::QueueBoxRemoveManaged(Widget& w, bool returnToDesktop)
+{
+    if (w.kind != WidgetKind::FileBox) {
+        Remove(w);
+        return;
+    }
+    if (!fileWorker_.joinable()) {
+        fileStop_ = false;
+        fileCancel_.store(false, std::memory_order_relaxed);
+        fileWorker_ = std::thread([this]() { FileWorker(); });
+    }
+    FileJob job;
+    job.op = FileJob::Op::ReturnAndRemove;
+    job.widget = &w;
+    job.folder = w.content.folder;
+    job.returnToDesktop = returnToDesktop;
+    {
+        std::lock_guard g(fileMu_);
+        fileJobs_.push_back(std::move(job));
+    }
+    fileCv_.notify_one();
+}
+
+} // namespace atrium
