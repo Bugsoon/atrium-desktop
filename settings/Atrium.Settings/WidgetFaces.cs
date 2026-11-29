@@ -202,7 +202,7 @@ internal static partial class WidgetFaces
                 Calendar(c, size, w, h, now, p);
                 break;
             case "filebox":
-                PaintFileBox(c, size, w, h, p);
+                PaintFileBox(c, size, w, p);
                 break;
             case "battery":
                 {

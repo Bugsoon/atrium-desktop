@@ -6,17 +6,17 @@ namespace Atrium.Settings;
 internal static partial class WidgetFaces
 {
     // Sample preview matching PaintFileBoxFace for Settings widget gallery cards.
-    private static void PaintFileBox(Canvas c, string size, double w, double h, Pal p)
+    private static void PaintFileBox(Canvas c, string size, double w, Pal p)
     {
-        const double headerH = 38;
-        Text(c, Loc.T("File Box"), Pad, 4, w - 58, headerH - 2, 13, p.Text, 2, 0, p);
-        Glyph(c, "\uE718", w - 54, 7, w - 32, headerH - 7, 11.5, p.Sub);
-        Glyph(c, "\uE712", w - 30, 7, w - 8, headerH - 7, 12, p.Sub);
-        Line(c, Pad, headerH, w - Pad, headerH, A(p.Text, 0.10), 1);
+        const double HeaderH = 38;
+        Text(c, Loc.T("File Box"), Pad, 4, w - 58, HeaderH - 2, 13, p.Text, 2, 0, p);
+        Glyph(c, "\uE718", w - 54, 7, w - 32, HeaderH - 7, 11.5, p.Sub);
+        Glyph(c, "\uE712", w - 30, 7, w - 8, HeaderH - 7, 12, p.Sub);
+        Line(c, Pad, HeaderH, w - Pad, HeaderH, A(p.Text, 0.10), 1);
 
         int cols = size == "small" ? 2 : 4;
         int rows = size == "large" ? 3 : 2;
-        double gridL = Pad, gridT = headerH + 6, gridW = w - 2 * Pad, cellW = (gridW - (cols - 1) * 6) / cols;
+        double gridL = Pad, gridT = HeaderH + 6, gridW = w - 2 * Pad, cellW = (gridW - (cols - 1) * 6) / cols;
         (string Glyph, string Label, Color Tint)[] sample =
         [
             ("\uE8B7", Loc.T("Documents"), p.Blue),
