@@ -113,6 +113,8 @@ struct WidgetContent {
     bool boxDragCopy = false;
     float boxExpandT = 1.f;
     float boxScrollAlpha = 0.f;
+    std::vector<StashedBoxItem> stashedItems;
+    std::vector<std::wstring> managedItems;
 };
 
 // What every widget may show.

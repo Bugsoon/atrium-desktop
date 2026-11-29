@@ -1124,12 +1124,12 @@
   "Return to Desktop": "Masaüstüne Geri Taşı",
   "Move to \"%s\"": "\"%s\" kutusuna taşı",
   "Move to Recycle Bin": "Geri Dönüşüm Kutusuna Taşı",
-  "Remove managed box?": "Yönetilen kutu kaldırılsın mı?",
-  "Return files to Desktop & remove": "Dosyaları masaüstüne döndür ve kaldır",
-  "Keep folder on disk & remove": "Klasörü diskte tut ve kaldır",
+  "Return to Desktop & Remove": "Masaüstüne Döndür ve Kaldır",
+  "Stored in one Atrium Boxes folder; returns to Desktop on exit or removal": "Dosyalar tek Atrium Boxes klasöründe tutulur; çıkışta veya kaldırmada masaüstüne döner",
   "Always expanded": "Her zaman açık",
   "Auto-collapse header": "Başlığa otomatik daralt",
   "Hide at Top Edge": "Üst Kenarda Gizle",
+  "Hide at Bottom Edge": "Alt Kenarda Gizle",
   "Hide at Left Edge": "Sol Kenarda Gizle",
   "Hide at Right Edge": "Sağ Kenarda Gizle",
   "Move to screen edge to hide at edge": "Kenarda gizlemek için ekran kenarına taşıyın",
@@ -1137,13 +1137,14 @@
   "Auto-align edge boxes": "Kenar kutularını otomatik hizala",
   "Choose folder…": "Klasör seç…",
   "Open Folder": "Klasörü Aç",
+  "Open Shared Storage Folder": "Ortak Depolama Klasörünü Aç",
   "Sort by Name": "Ada göre sırala",
   "Sort by Date Modified": "Değiştirme tarihine göre sırala",
   "Sort by Type": "Türe göre sırala",
   "New File Box": "Yeni Dosya Kutusu",
   "Choose folder for File Box": "Dosya Kutusu için klasör seçin",
-  "Compact folder box": "Kompakt masaüstü dosya kutusu",
-  "Roll-up desktop organizer": "Daralabilen masaüstü düzenleyici",
-  "Spacious workspace box": "Geniş çalışma alanı dosya kutusu"
+  "Compact box; drag files in, or drag to screen edge to hide": "Kompakt kutu; dosyaları sürükleyip düzenleyin, gizlemek için ekran kenarına taşıyın",
+  "Shared Atrium Boxes folder; returns files to Desktop on exit or removal": "Ortak Atrium Boxes klasörü; çıkışta veya kutu kaldırıldığında dosyalar masaüstüne döner",
+  "Large box or external folder; dock at screen edges to auto-hide": "Büyük kutu veya harici klasör; otomatik gizlemek için ekran kenarına yerleştirin"
  }
 }

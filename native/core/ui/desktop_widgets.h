@@ -38,6 +38,7 @@ public:
     void SetStatus(const SystemStatus& status);
     void SetOnRight(bool onRight);
     void SetBarEdge(BarEdge edge);
+    void SetBarMetrics(bool visible, BarEdge edge, RECT barRectPx, int baseBarWidthPx);
     // The bar's monitor: the widgets live in its work area, where its capture gives them glass.
     void SetMonitor(HMONITOR monitor, bool refresh = false);
     void SetMaterial(WidgetMaterial material);
@@ -49,6 +50,7 @@ public:
                     BoxCollapseMode mode = BoxCollapseMode::Rollup);
     bool DrawerAutoAlign() const { return drawerAutoAlign_; }
     void SetDrawerAutoAlign(bool on);
+    void SetSkipStashOnExit(bool skip) { skipStashOnExit_ = skip; }
     void OnShellRestart();
     static bool ParseNames(const std::wstring& kind, const std::wstring& size, WidgetKind& outKind, WidgetSize& outSize);
 
@@ -80,7 +82,9 @@ private:
     void Resize(Widget& w, WidgetSize size);
     // The grid in the work area of the bar's monitor.
     float Scale() const;
+    RECT DrawerWorkArea() const;
     RECT WorkArea() const;
+    BottomDockAvoidance CurrentBottomDockAvoidance() const;
     int Cols() const;
     int Rows() const;
     int VisualCol(int col, WidgetSize size) const;
@@ -147,8 +151,14 @@ private:
     void QueueBoxTransfer(Widget& w, std::vector<std::wstring> paths, bool copy, Widget* refreshSource = nullptr);
     void QueueBoxRecycle(Widget& w, std::wstring path);
     void QueueBoxReturnToDesktop(Widget& w, std::wstring path);
-    void QueueBoxRemoveManaged(Widget& w, bool returnToDesktop);
-    void SetBoxCollapseMode(Widget& w, BoxCollapseMode mode);
+    void QueueBoxReturnNamed(const std::wstring& folder, std::vector<std::wstring> names);
+    void QueueBoxRemoveManaged(Widget& w);
+    void MoveManagedItemsInstant(Widget& from, Widget& to, const std::vector<std::wstring>& names);
+    void MigrateLegacyManagedBoxes();
+    void StopFileWorker();
+    void StashManagedBoxesToDesktop();
+    void RestoreStashedBoxesFromDesktop();
+    void SetBoxCollapseMode(Widget& w, BoxCollapseMode mode, float initialEdgeRatio = -1.f);
     void SetBoxExpand(Widget& w, bool expanded, bool immediate = false);
     void CollapseSiblingDrawers(const Widget& active);
     void TickBoxAnimations();
@@ -165,10 +175,9 @@ private:
     void ShowFileBoxMenu(Widget& w, POINT screenPt);
     void ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT screenPt);
     void PickBoxFolder(Widget& w);
-    void ConfirmRemoveFileBox(Widget& w, POINT at);
 
     struct FileJob {
-        enum class Op { Load, Transfer, Recycle, ReturnSingle, ReturnAndRemove };
+        enum class Op { Load, Transfer, Recycle, ReturnSingle, ReturnNamed, ReturnAndRemove };
         Op op = Op::Load;
         void* widget = nullptr;
         void* refreshSource = nullptr;
@@ -177,10 +186,18 @@ private:
         BoxSortMode sort = BoxSortMode::Name;
         UINT iconPx = 48;
         std::vector<std::wstring> paths;
+        std::vector<std::wstring> filterNames;
         std::wstring singlePath;
+        std::wstring removeName;
+        bool managed = false;
         bool copy = false;
         bool returnToDesktop = false;
+        bool removeEmptyFolder = false;
     };
+
+    void EnqueueFileJob(FileJob job, void* cancelLoadFor = nullptr);
+    void StartBoxWatch(Widget& w);
+    void QueueBoxSingleOp(Widget& w, FileJob::Op op, std::wstring path);
 
     struct PhotoJob {
         std::wstring current;
@@ -197,7 +214,10 @@ private:
     HWINEVENTHOOK hook_ = nullptr, minHook_ = nullptr, showHook_ = nullptr, uncloakHook_ = nullptr;
     bool enabled_ = false;
     bool onRight_ = false;
+    bool barVisible_ = true;
     BarEdge barEdge_ = BarEdge::Bottom;
+    RECT barRectPx_{};
+    int baseBarWidthPx_ = 0;
     HMONITOR monitor_ = nullptr;
     std::vector<std::unique_ptr<Widget>> widgets_;
     // Saved widgets this screen has no room for (JSON): kept in the layout
@@ -228,6 +248,7 @@ private:
     bool fileStop_ = false;
     std::atomic<bool> fileCancel_{false};
     std::thread fileWorker_;
+    bool skipStashOnExit_ = false;
     bool restackPosted_ = false;
     bool wasShowDesktop_ = false;
     ULONGLONG lastRestackLog_ = 0;

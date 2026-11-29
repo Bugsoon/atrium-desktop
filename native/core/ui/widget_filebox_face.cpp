@@ -77,9 +77,17 @@ void PaintFileBoxFace(Canvas& c, WidgetSize size, const WidgetContent& content, 
             c.Text(Tr(L"Right-click to choose a folder"), D2D1::RectF(m.contentRect.left, viewMidY + 14.f, m.contentRect.right, viewMidY + 32.f), 10.5f,
                    p.sub, DWRITE_FONT_WEIGHT_NORMAL, 1);
         } else if (content.boxLoaded && content.boxItems.empty()) {
-            c.Glyph(L"\uE8B7", D2D1::RectF(m.contentRect.left, viewMidY - 28.f, m.contentRect.right, viewMidY), 22.f, p.sub);
-            c.Text(Tr(L"Drop files here"), D2D1::RectF(m.contentRect.left, viewMidY + 2.f, m.contentRect.right, viewMidY + 22.f), 11.5f, p.sub,
-                   DWRITE_FONT_WEIGHT_NORMAL, 1);
+            const float contentH = m.contentRect.bottom - m.contentRect.top;
+            const bool showHint = content.managed && contentH >= 88.f;
+            const float yShift = showHint ? -12.f : 0.f;
+            c.Glyph(L"\uE8B7", D2D1::RectF(m.contentRect.left, viewMidY - 28.f + yShift, m.contentRect.right, viewMidY + yShift), 22.f, p.sub);
+            c.Text(Tr(L"Drop files here"), D2D1::RectF(m.contentRect.left, viewMidY + 2.f + yShift, m.contentRect.right, viewMidY + 22.f + yShift),
+                   11.5f, p.sub, DWRITE_FONT_WEIGHT_NORMAL, 1);
+            if (showHint) {
+                c.Text(Tr(L"Stored in one Atrium Boxes folder; returns to Desktop on exit or removal"),
+                       D2D1::RectF(m.contentRect.left + 4.f, viewMidY + 22.f + yShift, m.contentRect.right - 4.f, m.contentRect.bottom - 2.f), 9.5f,
+                       p.faint, DWRITE_FONT_WEIGHT_NORMAL, 1, true);
+            }
         } else {
             const float scroll = std::clamp(content.scroll, 0.f, m.scrollMax);
             for (size_t i = 0; i < content.boxItems.size(); ++i) {

@@ -5,6 +5,7 @@
 #include "localization.h"
 #include "log.h"
 #include "shell/shell_icon.h"
+#include "win32_path.h"
 #include "../posted.h"
 
 #include <shellapi.h>
@@ -35,6 +36,8 @@ struct BoxFilesPayload {
     unsigned gen = 0;
     std::wstring folder;
     bool missing = false;
+    bool folderMissing = false;
+    std::vector<std::wstring> presentNames;
     std::vector<BoxVisualItem> items;
 };
 
@@ -42,6 +45,10 @@ struct BoxOpDonePayload {
     void* widget = nullptr;
     bool removeWidget = false;
     std::vector<void*> refreshWidgets;
+    std::vector<std::wstring> addedNames;
+    std::vector<std::wstring> removedFromSourceNames;
+    bool singleRemoved = false;
+    std::wstring singleRemovedName;
 };
 
 struct BoxDropPayload {
@@ -180,7 +187,7 @@ void DesktopWidgets::InitFileBox(Widget& w, bool startExpanded)
         w.content.title = w.content.folder.empty() ? Tr(L"File Box") : FileNameOfPath(w.content.folder);
 
     if (w.content.folder.empty() && w.content.managed)
-        w.content.folder = EnsureManagedBoxDir(w.content.title);
+        w.content.folder = AtriumBoxesRootDir();
 
     const bool openNow = w.content.collapseMode == BoxCollapseMode::None || startExpanded;
     w.content.boxExpandT = openNow ? 1.f : 0.f;
@@ -201,14 +208,35 @@ void DesktopWidgets::InitFileBox(Widget& w, bool startExpanded)
             w.dropTarget = drop.as<IDropTarget>();
     }
 
-    if (!w.content.folder.empty()) {
-        Widget* wp = &w;
-        HWND host = host_;
-        w.watch = std::make_unique<FileBoxWatch>();
-        w.watch->Start(w.content.folder, [host, wp]() { PostMessageW(host, WM_WIDGET_WATCH, 0, reinterpret_cast<LPARAM>(wp)); });
-    }
+    StartBoxWatch(w);
     EnsureBoxHoverWatch();
     RequestBoxLoad(w);
+}
+
+void DesktopWidgets::StartBoxWatch(Widget& w)
+{
+    if (w.watch || w.content.folder.empty() || GetFileAttributesW(w.content.folder.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return;
+    Widget* wp = &w;
+    HWND host = host_;
+    w.watch = std::make_unique<FileBoxWatch>();
+    w.watch->Start(w.content.folder, [host, wp]() { PostMessageW(host, WM_WIDGET_WATCH, 0, reinterpret_cast<LPARAM>(wp)); });
+}
+
+void DesktopWidgets::EnqueueFileJob(FileJob job, void* cancelLoadFor)
+{
+    if (!fileWorker_.joinable()) {
+        fileStop_ = false;
+        fileCancel_.store(false, std::memory_order_relaxed);
+        fileWorker_ = std::thread([this]() { FileWorker(); });
+    }
+    {
+        std::lock_guard g(fileMu_);
+        if (cancelLoadFor)
+            std::erase_if(fileJobs_, [&](const FileJob& j) { return j.op == FileJob::Op::Load && j.widget == cancelLoadFor; });
+        fileJobs_.push_back(std::move(job));
+    }
+    fileCv_.notify_one();
 }
 
 void DesktopWidgets::TeardownFileBox(Widget& w)
@@ -242,7 +270,7 @@ void DesktopWidgets::RebuildWidgetSurface(Widget& w)
 
 void DesktopWidgets::RequestBoxLoad(Widget& w)
 {
-    if (w.kind != WidgetKind::FileBox)
+    if (w.kind != WidgetKind::FileBox || w.removing)
         return;
     const unsigned gen = ++filesGen_;
     w.filesGen = gen;
@@ -251,20 +279,12 @@ void DesktopWidgets::RequestBoxLoad(Widget& w)
     job.widget = &w;
     job.gen = gen;
     job.folder = w.content.folder;
+    job.managed = w.content.managed;
+    if (job.managed)
+        job.filterNames = w.content.managedItems;
     job.sort = w.content.sortMode;
     job.iconPx = UINT(std::clamp(int(std::lround(kBoxIconDip * Scale())), 24, 96));
-
-    if (!fileWorker_.joinable()) {
-        fileStop_ = false;
-        fileCancel_.store(false, std::memory_order_relaxed);
-        fileWorker_ = std::thread([this]() { FileWorker(); });
-    }
-    {
-        std::lock_guard g(fileMu_);
-        std::erase_if(fileJobs_, [&](const FileJob& j) { return j.op == FileJob::Op::Load && j.widget == job.widget; });
-        fileJobs_.push_back(std::move(job));
-    }
-    fileCv_.notify_one();
+    EnqueueFileJob(std::move(job), &w);
 }
 
 void DesktopWidgets::FileWorker()
@@ -296,14 +316,28 @@ void DesktopWidgets::FileWorker()
             payload->folder = job.folder;
 
             const DWORD attrs = job.folder.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(job.folder.c_str());
-            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                payload->missing = true;
-            } else {
+            const bool dirOk = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (!dirOk) {
+                payload->missing = !job.managed;
+                payload->folderMissing = true;
+            } else if (!job.managed || !job.filterNames.empty()) {
+                std::unordered_set<std::wstring> allowed;
+                if (job.managed) {
+                    allowed.reserve(job.filterNames.size());
+                    for (const std::wstring& n : job.filterNames)
+                        allowed.insert(FoldCase(n));
+                }
                 const std::vector<BoxFileEntry> entries = EnumerateBoxFolder(job.folder, job.sort);
                 payload->items.reserve(entries.size());
                 for (const BoxFileEntry& e : entries) {
                     if (fileCancel_.load(std::memory_order_relaxed))
                         break;
+                    if (job.managed) {
+                        const std::wstring folded = FoldCase(e.name);
+                        if (!allowed.contains(folded))
+                            continue;
+                        payload->presentNames.push_back(folded);
+                    }
                     BoxVisualItem v;
                     v.name = e.name;
                     v.displayName = e.displayName;
@@ -345,17 +379,44 @@ void DesktopWidgets::FileWorker()
 
         if (job.op == FileJob::Op::Transfer) {
             const BoxTransferResult res = TransferFilesToFolder(job.paths, job.folder, job.copy, &fileCancel_);
+            done->addedNames.reserve(res.destPaths.size());
+            for (const std::wstring& dp : res.destPaths) {
+                const std::wstring name = FileNameOfPath(dp);
+                if (IsSafeFileNameSegment(name))
+                    done->addedNames.push_back(name);
+            }
+            if (!job.copy && job.refreshSource) {
+                for (const std::wstring& rawSrc : job.paths) {
+                    const std::wstring src = NormalizeBoxFolderPath(rawSrc);
+                    if (!src.empty() && GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                        const std::wstring name = FileNameOfPath(src);
+                        if (IsSafeFileNameSegment(name))
+                            done->removedFromSourceNames.push_back(name);
+                    }
+                }
+            }
             Log(L"filebox: %s %d/%zu item(s) (failed %d) -> %s", job.copy ? L"copy" : L"move", res.succeeded, job.paths.size(), res.failed,
                 job.folder.c_str());
         } else if (job.op == FileJob::Op::Recycle) {
-            RecycleFile(job.singlePath, &fileCancel_);
+            if (RecycleFile(job.singlePath, &fileCancel_)) {
+                done->singleRemoved = true;
+                done->singleRemovedName = job.removeName;
+            }
         } else if (job.op == FileJob::Op::ReturnSingle) {
             const std::wstring desktop = UserDesktopDir();
-            if (!desktop.empty())
-                TransferFilesToFolder({job.singlePath}, desktop, false, &fileCancel_);
+            if (!desktop.empty() && TransferFilesToFolder({job.singlePath}, desktop, false, &fileCancel_).succeeded > 0) {
+                done->singleRemoved = true;
+                done->singleRemovedName = job.removeName;
+            }
+        } else if (job.op == FileJob::Op::ReturnNamed) {
+            ReturnNamedFilesToDesktop(job.folder, job.filterNames, {}, job.removeEmptyFolder, &fileCancel_);
         } else if (job.op == FileJob::Op::ReturnAndRemove) {
-            if (job.returnToDesktop)
-                ReturnFolderFilesToDesktop(job.folder, {}, true, &fileCancel_);
+            if (job.returnToDesktop) {
+                if (job.managed)
+                    ReturnNamedFilesToDesktop(job.folder, job.filterNames, {}, job.removeEmptyFolder, &fileCancel_);
+                else
+                    ReturnFolderFilesToDesktop(job.folder, {}, job.removeEmptyFolder, &fileCancel_);
+            }
             done->removeWidget = true;
         }
         if (!fileCancel_.load(std::memory_order_relaxed))
@@ -369,7 +430,7 @@ void DesktopWidgets::OnBoxFilesReady(LPARAM lp)
 {
     auto payload = TakePosted<BoxFilesPayload>(lp);
     auto* wd = static_cast<Widget*>(payload->widget);
-    if (!Has(wd) || wd->kind != WidgetKind::FileBox || payload->gen != wd->filesGen)
+    if (!Has(wd) || wd->removing || wd->kind != WidgetKind::FileBox || payload->gen != wd->filesGen)
         return;
 
     if (wd->surface) {
@@ -393,13 +454,31 @@ void DesktopWidgets::OnBoxFilesReady(LPARAM lp)
     const FileBoxGridMetrics m = ComputeFileBoxGrid(WidgetWidth(wd->size), WidgetHeight(wd->size), wd->content.boxItems.size(),
                                                       !IsEdgeDrawer(*wd), wd->content.boxDragOver);
     wd->content.scroll = std::clamp(wd->content.scroll, 0.f, m.scrollMax);
+
+    if (wd->content.managed && wd->transferring == 0) {
+        bool pruned = false;
+        if (payload->folderMissing) {
+            if (!wd->content.managedItems.empty()) {
+                wd->content.managedItems.clear();
+                pruned = true;
+            }
+        } else {
+            std::unordered_set<std::wstring> present(payload->presentNames.begin(), payload->presentNames.end());
+            const size_t before = wd->content.managedItems.size();
+            std::erase_if(wd->content.managedItems, [&](const std::wstring& n) { return !present.contains(FoldCase(n)); });
+            pruned = wd->content.managedItems.size() != before;
+        }
+        if (pruned)
+            Save();
+    }
+
     if (wd->surface)
         wd->surface->Invalidate();
 }
 
 void DesktopWidgets::OnBoxWatchNotify(Widget* w)
 {
-    if (!Has(w) || w->kind != WidgetKind::FileBox)
+    if (!Has(w) || w->removing || w->kind != WidgetKind::FileBox)
         return;
     w->watchDirty = true;
     if (w->transferring == 0)
@@ -410,7 +489,7 @@ void DesktopWidgets::FlushBoxWatchDirty()
 {
     KillTimer(host_, kBoxWatchTimer);
     for (auto& w : widgets_) {
-        if (w->kind == WidgetKind::FileBox && w->watchDirty && w->transferring == 0) {
+        if (!w->removing && w->kind == WidgetKind::FileBox && w->watchDirty && w->transferring == 0) {
             w->watchDirty = false;
             RequestBoxLoad(*w);
         }
@@ -420,41 +499,116 @@ void DesktopWidgets::FlushBoxWatchDirty()
 void DesktopWidgets::OnBoxFileOpDone(LPARAM lp)
 {
     auto done = TakePosted<BoxOpDonePayload>(lp);
-    for (void* p : done->refreshWidgets) {
-        auto* wd = static_cast<Widget*>(p);
-        if (Has(wd) && wd->kind == WidgetKind::FileBox) {
-            wd->transferring = std::max(0, wd->transferring - 1);
-            wd->watchDirty = false;
-            if (!done->removeWidget)
-                RequestBoxLoad(*wd);
-        }
-    }
-    EnsureBoxHoverWatch();
     if (done->removeWidget) {
         auto* wd = static_cast<Widget*>(done->widget);
         if (Has(wd))
             RemoveNow(*wd);
+        EnsureBoxHoverWatch();
+        return;
     }
+
+    bool savedAny = false;
+    for (void* p : done->refreshWidgets) {
+        auto* wd = static_cast<Widget*>(p);
+        if (!Has(wd) || wd->kind != WidgetKind::FileBox)
+            continue;
+        wd->transferring = std::max(0, wd->transferring - 1);
+        wd->watchDirty = false;
+        if (wd->removing)
+            continue;
+        if (wd->content.managed) {
+            if (wd == done->widget) {
+                if (AppendUniqueManagedNames(wd->content.managedItems, done->addedNames))
+                    savedAny = true;
+                if (done->singleRemoved && !done->singleRemovedName.empty() &&
+                    RemoveManagedNames(wd->content.managedItems, {done->singleRemovedName})) {
+                    savedAny = true;
+                }
+            } else if (!done->removedFromSourceNames.empty()) {
+                if (RemoveManagedNames(wd->content.managedItems, done->removedFromSourceNames))
+                    savedAny = true;
+            }
+        }
+        StartBoxWatch(*wd);
+        RequestBoxLoad(*wd);
+    }
+    if (savedAny)
+        Save();
+    EnsureBoxHoverWatch();
 }
 
 void DesktopWidgets::OnBoxDropFiles(LPARAM lp)
 {
     auto drop = TakePosted<BoxDropPayload>(lp);
     auto* wd = static_cast<Widget*>(drop->widget);
-    if (!Has(wd) || wd->kind != WidgetKind::FileBox)
+    if (!Has(wd) || wd->removing || wd->kind != WidgetKind::FileBox)
         return;
     QueueBoxTransfer(*wd, std::move(drop->paths), drop->copy);
 }
 
+void DesktopWidgets::MoveManagedItemsInstant(Widget& from, Widget& to, const std::vector<std::wstring>& names)
+{
+    if (from.removing || to.removing || !from.content.managed || !to.content.managed || names.empty())
+        return;
+    bool changed = false;
+    if (&from != &to && RemoveManagedNames(from.content.managedItems, names))
+        changed = true;
+    if (AppendUniqueManagedNames(to.content.managedItems, names))
+        changed = true;
+    if (!changed)
+        return;
+    Save();
+    if (&from != &to)
+        RequestBoxLoad(from);
+    RequestBoxLoad(to);
+}
+
 void DesktopWidgets::QueueBoxTransfer(Widget& w, std::vector<std::wstring> paths, bool copy, Widget* refreshSource)
 {
-    if (paths.empty() || w.content.folder.empty())
+    if (w.removing || paths.empty())
         return;
-    if (!fileWorker_.joinable()) {
-        fileStop_ = false;
-        fileCancel_.store(false, std::memory_order_relaxed);
-        fileWorker_ = std::thread([this]() { FileWorker(); });
+    if (w.content.managed && w.content.folder.empty())
+        w.content.folder = AtriumBoxesRootDir();
+    if (w.content.folder.empty())
+        return;
+
+    if (w.content.managed && !copy) {
+        std::vector<std::wstring> samePoolNames;
+        std::vector<std::wstring> externalPaths;
+        for (const std::wstring& raw : paths) {
+            const std::wstring np = NormalizeBoxFolderPath(raw);
+            if (np.empty())
+                continue;
+            if (IsSamePath(ParentDirOfPath(np), w.content.folder) && GetFileAttributesW(np.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                const std::wstring name = FileNameOfPath(np);
+                if (IsSafeFileNameSegment(name))
+                    samePoolNames.push_back(name);
+            } else {
+                externalPaths.push_back(np);
+            }
+        }
+        if (!samePoolNames.empty()) {
+            std::vector<Widget*> changedSources;
+            for (auto& other : widgets_) {
+                if (other.get() == &w || other->removing || other->kind != WidgetKind::FileBox || !other->content.managed)
+                    continue;
+                if (IsSamePath(other->content.folder, w.content.folder) && RemoveManagedNames(other->content.managedItems, samePoolNames))
+                    changedSources.push_back(other.get());
+            }
+            const bool added = AppendUniqueManagedNames(w.content.managedItems, samePoolNames);
+            if (added || !changedSources.empty()) {
+                Save();
+                for (Widget* src : changedSources)
+                    RequestBoxLoad(*src);
+                if (externalPaths.empty())
+                    RequestBoxLoad(w);
+            }
+        }
+        if (externalPaths.empty())
+            return;
+        paths = std::move(externalPaths);
     }
+
     ++w.transferring;
     if (refreshSource && refreshSource != &w)
         ++refreshSource->transferring;
@@ -466,78 +620,91 @@ void DesktopWidgets::QueueBoxTransfer(Widget& w, std::vector<std::wstring> paths
     job.folder = w.content.folder;
     job.paths = std::move(paths);
     job.copy = copy;
-    {
-        std::lock_guard g(fileMu_);
-        fileJobs_.push_back(std::move(job));
-    }
-    fileCv_.notify_one();
+    EnqueueFileJob(std::move(job));
 }
 
-void DesktopWidgets::QueueBoxRecycle(Widget& w, std::wstring path)
+void DesktopWidgets::QueueBoxSingleOp(Widget& w, FileJob::Op op, std::wstring path)
 {
-    if (path.empty())
+    if (w.removing || path.empty())
         return;
-    if (!fileWorker_.joinable()) {
-        fileStop_ = false;
-        fileCancel_.store(false, std::memory_order_relaxed);
-        fileWorker_ = std::thread([this]() { FileWorker(); });
-    }
     ++w.transferring;
     EnsureBoxHoverWatch();
     FileJob job;
-    job.op = FileJob::Op::Recycle;
+    job.op = op;
     job.widget = &w;
+    job.removeName = FileNameOfPath(path);
     job.singlePath = std::move(path);
-    {
-        std::lock_guard g(fileMu_);
-        fileJobs_.push_back(std::move(job));
-    }
-    fileCv_.notify_one();
+    EnqueueFileJob(std::move(job));
 }
+
+void DesktopWidgets::QueueBoxRecycle(Widget& w, std::wstring path) { QueueBoxSingleOp(w, FileJob::Op::Recycle, std::move(path)); }
 
 void DesktopWidgets::QueueBoxReturnToDesktop(Widget& w, std::wstring path)
 {
-    if (path.empty())
-        return;
-    if (!fileWorker_.joinable()) {
-        fileStop_ = false;
-        fileCancel_.store(false, std::memory_order_relaxed);
-        fileWorker_ = std::thread([this]() { FileWorker(); });
-    }
-    ++w.transferring;
-    EnsureBoxHoverWatch();
-    FileJob job;
-    job.op = FileJob::Op::ReturnSingle;
-    job.widget = &w;
-    job.singlePath = std::move(path);
-    {
-        std::lock_guard g(fileMu_);
-        fileJobs_.push_back(std::move(job));
-    }
-    fileCv_.notify_one();
+    QueueBoxSingleOp(w, FileJob::Op::ReturnSingle, std::move(path));
 }
 
-void DesktopWidgets::QueueBoxRemoveManaged(Widget& w, bool returnToDesktop)
+void DesktopWidgets::QueueBoxReturnNamed(const std::wstring& folder, std::vector<std::wstring> names)
+{
+    if (folder.empty() || names.empty())
+        return;
+    const bool anyOtherUsingFolder = std::ranges::any_of(widgets_, [&](const auto& p) {
+        return !p->removing && p->kind == WidgetKind::FileBox && !p->content.folder.empty() && IsSamePath(p->content.folder, folder);
+    });
+    FileJob job;
+    job.op = FileJob::Op::ReturnNamed;
+    job.folder = folder;
+    job.filterNames = std::move(names);
+    job.removeEmptyFolder = !anyOtherUsingFolder;
+    EnqueueFileJob(std::move(job));
+}
+
+void DesktopWidgets::QueueBoxRemoveManaged(Widget& w)
 {
     if (w.kind != WidgetKind::FileBox) {
         Remove(w);
         return;
     }
-    if (!fileWorker_.joinable()) {
-        fileStop_ = false;
-        fileCancel_.store(false, std::memory_order_relaxed);
-        fileWorker_ = std::thread([this]() { FileWorker(); });
-    }
+    if (w.removing)
+        return;
+    w.removing = true;
+    const bool wasEdge = IsEdgeDrawer(w);
+    TeardownFileBox(w);
+    if (w.surface)
+        w.surface->Hide(false);
+    if (wasEdge)
+        LayoutEdgeDrawers(true);
+
+    const std::wstring folder = w.content.folder;
+    const bool anyOtherUsingFolder = !folder.empty() && std::ranges::any_of(widgets_, [&](const auto& p) {
+        return p.get() != &w && !p->removing && p->kind == WidgetKind::FileBox && !p->content.folder.empty() &&
+               IsSamePath(p->content.folder, folder);
+    });
+
     FileJob job;
     job.op = FileJob::Op::ReturnAndRemove;
     job.widget = &w;
-    job.folder = w.content.folder;
-    job.returnToDesktop = returnToDesktop;
+    job.folder = folder;
+    job.managed = w.content.managed;
+    job.filterNames = w.content.managedItems;
+    job.returnToDesktop = true;
+    job.removeEmptyFolder = !anyOtherUsingFolder;
+    EnqueueFileJob(std::move(job), &w);
+}
+
+void DesktopWidgets::StopFileWorker()
+{
+    fileCancel_.store(true, std::memory_order_release);
     {
         std::lock_guard g(fileMu_);
-        fileJobs_.push_back(std::move(job));
+        fileStop_ = true;
+        fileJobs_.clear();
     }
-    fileCv_.notify_one();
+    fileCv_.notify_all();
+    if (fileWorker_.joinable())
+        fileWorker_.join();
+    fileStop_ = false;
+    fileCancel_.store(false, std::memory_order_relaxed);
 }
 
 } // namespace atrium

@@ -1124,12 +1124,12 @@
   "Return to Desktop": "Вернуть на рабочий стол",
   "Move to \"%s\"": "Переместить в «%s»",
   "Move to Recycle Bin": "Переместить в корзину",
-  "Remove managed box?": "Удалить управляемый контейнер?",
-  "Return files to Desktop & remove": "Вернуть файлы на рабочий стол и удалить",
-  "Keep folder on disk & remove": "Оставить папку на диске и удалить",
+  "Return to Desktop & Remove": "Вернуть файлы на рабочий стол и удалить",
+  "Stored in one Atrium Boxes folder; returns to Desktop on exit or removal": "Файлы хранятся в одной папке Atrium Boxes; при выходе или удалении вернутся на рабочий стол",
   "Always expanded": "Всегда развёрнуто",
   "Auto-collapse header": "Сворачивать до заголовка",
   "Hide at Top Edge": "Скрывать у верхнего края",
+  "Hide at Bottom Edge": "Скрывать у нижнего края",
   "Hide at Left Edge": "Скрывать у левого края",
   "Hide at Right Edge": "Скрывать у правого края",
   "Move to screen edge to hide at edge": "Переместите к краю экрана для скрытия",
@@ -1137,13 +1137,14 @@
   "Auto-align edge boxes": "Автовыравнивание крайних контейнеров",
   "Choose folder…": "Выбрать папку…",
   "Open Folder": "Открыть папку",
+  "Open Shared Storage Folder": "Открыть общую папку хранения",
   "Sort by Name": "Сортировать по имени",
   "Sort by Date Modified": "Сортировать по дате изменения",
   "Sort by Type": "Сортировать по типу",
   "New File Box": "Новый контейнер файлов",
   "Choose folder for File Box": "Выберите папку для контейнера",
-  "Compact folder box": "Компактный контейнер для файлов",
-  "Roll-up desktop organizer": "Сворачиваемый органайзер рабочего стола",
-  "Spacious workspace box": "Просторный контейнер рабочей области"
+  "Compact box; drag files in, or drag to screen edge to hide": "Компактный контейнер: перетащите файлы внутрь или к краю экрана для скрытия",
+  "Shared Atrium Boxes folder; returns files to Desktop on exit or removal": "Общая папка Atrium Boxes; при выходе или удалении контейнера файлы вернутся на рабочий стол",
+  "Large box or external folder; dock at screen edges to auto-hide": "Большой контейнер или внешняя папка; можно закреплять у краёв экрана"
  }
 }

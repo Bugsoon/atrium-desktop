@@ -414,6 +414,9 @@ void HandleEndSessionMessage(WPARAM w)
 {
     if (w) {
         Log(L"core: session ending");
+        g_app.sessionEnding = true;
+        if (g_app.widgets)
+            g_app.widgets->SetSkipStashOnExit(true);
         if (g_app.chrome)
             g_app.chrome->RestoreForExit();
     }

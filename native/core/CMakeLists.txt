@@ -98,6 +98,7 @@ add_library(atrium_core_lib STATIC
     shell/jump_list.cpp
     shell/folder_stacks.cpp
     shell/file_box_fs.cpp
+    shell/file_box_watch.cpp
     shell/wechat_source.cpp
     shell/wechat_open.cpp
     shell/feishu_source.cpp

@@ -663,6 +663,8 @@ void ShutdownApp(HANDLE mutex, std::thread& startupThread)
     }
     g_app.lifecycle.reset(), g_app.server.reset(), g_app.updates.reset(), g_app.listener.reset();
     g_app.wechat.reset(), g_app.feishu.reset(), g_app.usb.reset();
+    if (g_app.sessionEnding && g_app.widgets)
+        g_app.widgets->SetSkipStashOnExit(true);
     g_app.notes.reset(), g_app.widgets.reset(), g_app.calendar.reset(), g_app.control.reset();
     g_app.trayPanel.reset(), g_app.tray.reset(), g_app.start.reset();
     g_app.menu.reset(), g_app.preview.reset();

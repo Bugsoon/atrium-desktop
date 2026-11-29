@@ -179,7 +179,7 @@ bool DesktopWidgets::OnMouseMove(Widget& w)
     GetCursorPos(&p);
     bool nextHover = true;
     if (w.kind == WidgetKind::FileBox && !w.down && w.surface) {
-        const RECT cr = IsEdgeDrawer(w) ? EdgeKeepOpenRect(w.content.collapseMode, w.lastOpenHostRectPx, WorkArea()) : w.surface->Rect();
+        const RECT cr = IsEdgeDrawer(w) ? EdgeKeepOpenRect(w.content.collapseMode, w.lastOpenHostRectPx, DrawerWorkArea()) : w.surface->Rect();
         nextHover = PtInRect(&cr, p) != FALSE || (IsEdgeDrawer(w) && PtInRect(&w.lastTabRectPx, p) != FALSE);
     }
     if (w.hover != nextHover) {

@@ -65,7 +65,7 @@ void DesktopWidgets::LayoutEdgeDrawers(bool animate)
     std::vector<Widget*> drawers;
     for (size_t i = 0; i < widgets_.size(); ++i) {
         Widget& w = *widgets_[i];
-        if (!IsEdgeDrawer(w))
+        if (w.removing || !IsEdgeDrawer(w))
             continue;
         EdgeDrawerSpec s;
         s.id = drawers.size();
@@ -82,9 +82,9 @@ void DesktopWidgets::LayoutEdgeDrawers(bool animate)
     if (drawers.empty())
         return;
 
-    const RECT wa = WorkArea();
+    const RECT wa = DrawerWorkArea();
     const float scale = Scale();
-    const std::vector<EdgeDrawerLayout> layouts = ResolveEdgeDrawersLayout(specs, wa, scale, drawerAutoAlign_);
+    const std::vector<EdgeDrawerLayout> layouts = ResolveEdgeDrawersLayout(specs, wa, scale, drawerAutoAlign_, CurrentBottomDockAvoidance());
 
     bool anyShown = false;
     for (const EdgeDrawerLayout& L : layouts) {
@@ -182,7 +182,7 @@ void DesktopWidgets::EnsureBoxHoverWatch()
     if (!enabled_ || !host_)
         return;
     const bool need = std::ranges::any_of(widgets_, [](const auto& w) {
-        if (w->kind != WidgetKind::FileBox)
+        if (w->removing || w->kind != WidgetKind::FileBox)
             return false;
         if (IsEdgeDrawer(*w))
             return true;
@@ -250,7 +250,7 @@ void DesktopWidgets::TickBoxHoverTimers()
     const ULONGLONG now = GetTickCount64();
     POINT cursor{};
     const bool haveCursor = GetCursorPos(&cursor) != FALSE;
-    const RECT wa = WorkArea();
+    const RECT wa = DrawerWorkArea();
     MONITORINFO mi{sizeof(mi)};
     if (!monitor_ || !GetMonitorInfoW(monitor_, &mi))
         GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
@@ -265,8 +265,8 @@ void DesktopWidgets::TickBoxHoverTimers()
     };
 
     for (auto& w : widgets_) {
-        if (w->kind != WidgetKind::FileBox || w->content.collapseMode == BoxCollapseMode::None) {
-            if (w->kind == WidgetKind::FileBox) {
+        if (w->removing || w->kind != WidgetKind::FileBox || w->content.collapseMode == BoxCollapseMode::None) {
+            if (!w->removing && w->kind == WidgetKind::FileBox) {
                 w->pendingExpand = false;
                 w->pendingCollapse = false;
             }
@@ -398,7 +398,7 @@ void DesktopWidgets::UpdateDrawerGameVisibility()
         LayoutEdgeDrawers(false);
 }
 
-void DesktopWidgets::SetBoxCollapseMode(Widget& w, BoxCollapseMode mode)
+void DesktopWidgets::SetBoxCollapseMode(Widget& w, BoxCollapseMode mode, float initialEdgeRatio)
 {
     if (w.kind != WidgetKind::FileBox || w.content.collapseMode == mode)
         return;
@@ -414,7 +414,7 @@ void DesktopWidgets::SetBoxCollapseMode(Widget& w, BoxCollapseMode mode)
                 nextOrder = std::max(nextOrder, other->content.edgeOrder + 1);
         }
         w.content.edgeOrder = nextOrder;
-        w.content.edgePosRatio = 0.5f;
+        w.content.edgePosRatio = initialEdgeRatio >= 0.f ? std::clamp(initialEdgeRatio, 0.f, 1.f) : 0.5f;
         w.waitEdgeLeave = true;
         w.pendingExpand = false;
         w.pendingCollapse = false;
@@ -471,7 +471,7 @@ bool DesktopWidgets::AddFileBox(WidgetSize size, const std::wstring& title, cons
     const std::wstring chosenTitle = title.empty() ? Tr(L"File Box") : title;
     std::wstring resolvedFolder = folder;
     if (resolvedFolder.empty() && managed)
-        resolvedFolder = EnsureManagedBoxDir(chosenTitle);
+        resolvedFolder = AtriumBoxesRootDir();
 
     int c = 0, r = 0;
     if (!IsEdgeDrawerMode(mode) && !FreeCellNear(0, 0, size, nullptr, c, r)) {
@@ -519,7 +519,7 @@ bool DesktopWidgets::HandleFileBoxMouseMove(Widget& w, POINT screen)
 
     const bool inside = w.surface && [&] {
         if (IsEdgeDrawer(w)) {
-            const RECT keepRect = EdgeKeepOpenRect(w.content.collapseMode, w.lastOpenHostRectPx, WorkArea());
+            const RECT keepRect = EdgeKeepOpenRect(w.content.collapseMode, w.lastOpenHostRectPx, DrawerWorkArea());
             return PtInRect(&keepRect, screen) != FALSE || PtInRect(&w.lastTabRectPx, screen) != FALSE;
         }
         const RECT r = w.surface->Rect();
@@ -671,13 +671,23 @@ bool DesktopWidgets::HandleFileBoxFinishDrag(Widget& w)
         return false;
     POINT cursor{};
     GetCursorPos(&cursor);
-    const RECT wa = WorkArea();
+    const RECT wa = DrawerWorkArea();
+    const BottomDockAvoidance dock = CurrentBottomDockAvoidance();
     const float s = Scale();
+
+    auto adjustRatioForBottomDock = [&](BoxCollapseMode mode, float ratio) {
+        if (mode != BoxCollapseMode::EdgeBottom || !dock.hasBottomBar)
+            return ratio;
+        const long dockCenter =
+            (dock.barRectPx.right > dock.barRectPx.left) ? (dock.barRectPx.left + dock.barRectPx.right) / 2 : (wa.left + wa.right) / 2;
+        return (cursor.x < dockCenter) ? std::min(ratio, 0.49f) : std::max(ratio, 0.51f);
+    };
 
     if (IsEdgeDrawer(w)) {
         if (ShouldDetachFromEdge(w.content.collapseMode, cursor, wa, s)) {
-            const float col = (float(cursor.x - wa.left) / s - kMargin) / (kWidgetCell + kWidgetGap);
-            const float row = (float(cursor.y - wa.top) / s - kMargin) / (kWidgetCell + kWidgetGap);
+            const RECT gridWa = WorkArea();
+            const float col = (float(cursor.x - gridWa.left) / s - kMargin) / (kWidgetCell + kWidgetGap);
+            const float row = (float(cursor.y - gridWa.top) / s - kMargin) / (kWidgetCell + kWidgetGap);
             int c = 0, r = 0;
             if (FreeCellNear(col, row, w.size, &w, c, r)) {
                 w.col = c;
@@ -687,7 +697,7 @@ bool DesktopWidgets::HandleFileBoxFinishDrag(Widget& w)
             return true;
         }
 
-        const float ratio = EdgeCursorRatio(w.content.collapseMode, cursor, wa);
+        const float ratio = adjustRatioForBottomDock(w.content.collapseMode, EdgeCursorRatio(w.content.collapseMode, cursor, wa));
         w.content.edgePosRatio = ratio;
 
         if (drawerAutoAlign_) {
@@ -711,9 +721,10 @@ bool DesktopWidgets::HandleFileBoxFinishDrag(Widget& w)
         return true;
     }
 
-    const std::optional<BoxCollapseMode> snap = DetectEdgeSnap(cursor, w.surface->Rect(), wa, s, barEdge_, true);
+    const std::optional<BoxCollapseMode> snap = DetectEdgeSnap(cursor, w.surface->Rect(), wa, s, barEdge_, barVisible_, dock);
     if (snap.has_value()) {
-        SetBoxCollapseMode(w, *snap);
+        const float ratio = adjustRatioForBottomDock(*snap, EdgeCursorRatio(*snap, cursor, wa));
+        SetBoxCollapseMode(w, *snap, ratio);
         return true;
     }
     return false;

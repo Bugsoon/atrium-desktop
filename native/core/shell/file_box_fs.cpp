@@ -202,6 +202,13 @@ std::wstring ExtensionLower(std::wstring_view fileName, bool isDir)
     return FoldCase(std::wstring(fileName.substr(dot)));
 }
 
+bool ResolveBoxAndDesktop(const std::wstring& folder, const std::wstring& desktopOverride, std::wstring& cleanFolder, std::wstring& desktop)
+{
+    cleanFolder = NormalizeBoxFolderPath(folder);
+    desktop = desktopOverride.empty() ? UserDesktopDir() : NormalizeBoxFolderPath(desktopOverride);
+    return !cleanFolder.empty() && !desktop.empty() && !IsSamePath(cleanFolder, desktop);
+}
+
 } // namespace
 
 BoxSortMode ParseBoxSortMode(std::wstring_view text)
@@ -284,6 +291,17 @@ bool IsSubPathOrEqual(std::wstring_view candidate, std::wstring_view parent)
     if (nc.size() <= np.size() || nc.compare(0, np.size(), np) != 0)
         return false;
     return np.back() == L'\\' || nc[np.size()] == L'\\';
+}
+
+bool IsSafeFileNameSegment(std::wstring_view name)
+{
+    if (name.empty() || name == L"." || name == L"..")
+        return false;
+    for (wchar_t ch : name) {
+        if (ch == L'\\' || ch == L'/' || ch == L':')
+            return false;
+    }
+    return true;
 }
 
 std::wstring ParentDirOfPath(std::wstring_view path)
@@ -626,165 +644,153 @@ bool RecycleFile(const std::wstring& path, const std::atomic<bool>* cancel)
     return SUCCEEDED(op->GetAnyOperationsAborted(&aborted)) && !aborted;
 }
 
+bool RemoveEmptyBoxDirectory(const std::wstring& dir)
+{
+    const std::wstring clean = NormalizeBoxFolderPath(dir);
+    if (clean.empty() || IsDriveRoot(clean) || IsSamePath(clean, UserDesktopDir()))
+        return false;
+    const DWORD attrs = GetFileAttributesW(clean.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        return false;
+
+    std::vector<std::wstring> autoMetadata;
+    bool hasOther = false;
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileExW(JoinPath(clean, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring name = fd.cFileName;
+            if (name == L"." || name == L"..")
+                continue;
+            const std::wstring folded = FoldCase(name);
+            const bool isMeta = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && (folded == L"desktop.ini" || folded == L"thumbs.db");
+            if (!isMeta) {
+                hasOther = true;
+                break;
+            }
+            autoMetadata.push_back(JoinPath(clean, name));
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    if (hasOther)
+        return false;
+    for (const std::wstring& meta : autoMetadata) {
+        SetFileAttributesW(meta.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(meta.c_str());
+    }
+    if (!RemoveDirectoryW(clean.c_str()))
+        return false;
+    SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, clean.c_str(), nullptr);
+    NotifyShellDirsUpdated({ParentDirOfPath(clean)});
+    return true;
+}
+
 BoxTransferResult ReturnFolderFilesToDesktop(const std::wstring& folder, const std::wstring& desktopOverride, bool removeEmptyFolder,
                                                const std::atomic<bool>* cancel)
 {
     const std::wstring cleanFolder = NormalizeBoxFolderPath(folder);
-    const std::wstring desktop = desktopOverride.empty() ? UserDesktopDir() : NormalizeBoxFolderPath(desktopOverride);
-    if (cleanFolder.empty() || desktop.empty() || IsSamePath(cleanFolder, desktop))
+    std::vector<std::wstring> names;
+    for (const BoxFileEntry& e : EnumerateBoxFolder(cleanFolder, BoxSortMode::Name))
+        names.push_back(e.name);
+    return ReturnNamedFilesToDesktop(cleanFolder, names, desktopOverride, removeEmptyFolder, cancel);
+}
+
+BoxTransferResult ReturnNamedFilesToDesktop(const std::wstring& folder, const std::vector<std::wstring>& names, const std::wstring& desktopOverride,
+                                              bool removeEmptyFolder, const std::atomic<bool>* cancel)
+{
+    std::wstring cleanFolder, desktop;
+    if (!ResolveBoxAndDesktop(folder, desktopOverride, cleanFolder, desktop))
         return {};
 
-    const std::vector<BoxFileEntry> entries = EnumerateBoxFolder(cleanFolder, BoxSortMode::Name);
     std::vector<std::wstring> sources;
-    sources.reserve(entries.size());
-    for (const auto& e : entries)
-        sources.push_back(e.fullPath);
+    sources.reserve(names.size());
+    std::unordered_set<std::wstring> seen;
+    for (const std::wstring& name : names) {
+        if (!IsSafeFileNameSegment(name) || !seen.insert(FoldCase(name)).second)
+            continue;
+        const std::wstring src = JoinPath(cleanFolder, name);
+        if (PathExists(src))
+            sources.push_back(src);
+    }
 
     BoxTransferResult res = TransferFilesToFolder(sources, desktop, false, cancel);
     const bool cancelled = cancel && cancel->load(std::memory_order_relaxed);
-    if (removeEmptyFolder && !cancelled && res.failed == 0 && EnumerateBoxFolder(cleanFolder, BoxSortMode::Name).empty())
-        RemoveDirectoryW(cleanFolder.c_str());
+    if (removeEmptyFolder && !cancelled && res.failed == 0)
+        RemoveEmptyBoxDirectory(cleanFolder);
     return res;
 }
 
-FileBoxWatch::~FileBoxWatch() { Stop(); }
-
-bool FileBoxWatch::Start(const std::wstring& folder, std::function<void()> onChange)
+BoxStashResult StashNamedFilesToDesktop(const std::wstring& folder, const std::vector<std::wstring>& names, const std::wstring& desktopOverride)
 {
-    Stop();
-    const std::wstring clean = NormalizeBoxFolderPath(folder);
-    if (clean.empty() || !onChange)
-        return false;
+    BoxStashResult res;
+    std::wstring cleanFolder, desktop;
+    if (!ResolveBoxAndDesktop(folder, desktopOverride, cleanFolder, desktop) || names.empty() || !EnsureDirectoryTree(desktop))
+        return res;
 
-    const HANDLE dir = CreateFileW(clean.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                   FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-    if (dir == INVALID_HANDLE_VALUE)
-        return false;
-
-    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE io = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!stop || !io || !ready) {
-        if (stop)
-            CloseHandle(stop);
-        if (io)
-            CloseHandle(io);
-        if (ready)
-            CloseHandle(ready);
-        CloseHandle(dir);
-        return false;
+    std::vector<std::wstring> reserved;
+    std::unordered_set<std::wstring> seen;
+    for (const std::wstring& name : names) {
+        if (!IsSafeFileNameSegment(name) || !seen.insert(FoldCase(name)).second)
+            continue;
+        const std::wstring src = JoinPath(cleanFolder, name);
+        const DWORD attrs = GetFileAttributesW(src.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES)
+            continue;
+        const std::wstring targetPath = UniqueChildPath(desktop, name, &reserved);
+        if (TryFastMove(src, targetPath, attrs)) {
+            reserved.push_back(targetPath);
+            res.items.push_back(StashedBoxItem{FileNameOfPath(targetPath), name});
+            ++res.moved;
+        } else {
+            ++res.skipped;
+        }
     }
-
-    folder_ = clean;
-    onChange_ = std::move(onChange);
-    dirHandle_ = dir;
-    stopEvent_ = stop;
-    ioEvent_ = io;
-    readyEvent_ = ready;
-    buffer_.assign(2048, 0);
-    overlapped_ = {};
-    overlapped_.hEvent = ioEvent_;
-    thread_ = std::thread([this]() { Run(); });
-    WaitForSingleObject(readyEvent_, 2000);
-    return true;
+    if (res.moved > 0)
+        NotifyShellDirsUpdated({cleanFolder, desktop});
+    return res;
 }
 
-void FileBoxWatch::Stop()
+BoxStashResult StashFolderFilesToDesktop(const std::wstring& folder, const std::wstring& desktopOverride)
 {
-    if (stopEvent_)
-        SetEvent(stopEvent_);
-    if (dirHandle_ != INVALID_HANDLE_VALUE)
-        CancelIoEx(dirHandle_, nullptr);
-    if (thread_.joinable())
-        thread_.join();
-
-    if (dirHandle_ != INVALID_HANDLE_VALUE) {
-        CloseHandle(dirHandle_);
-        dirHandle_ = INVALID_HANDLE_VALUE;
-    }
-    if (readyEvent_) {
-        CloseHandle(readyEvent_);
-        readyEvent_ = nullptr;
-    }
-    if (ioEvent_) {
-        CloseHandle(ioEvent_);
-        ioEvent_ = nullptr;
-    }
-    if (stopEvent_) {
-        CloseHandle(stopEvent_);
-        stopEvent_ = nullptr;
-    }
-    buffer_.clear();
-    overlapped_ = {};
-    onChange_ = nullptr;
-    folder_.clear();
+    const std::wstring cleanFolder = NormalizeBoxFolderPath(folder);
+    std::vector<std::wstring> names;
+    for (const BoxFileEntry& e : EnumerateBoxFolder(cleanFolder, BoxSortMode::Name))
+        names.push_back(e.name);
+    return StashNamedFilesToDesktop(cleanFolder, names, desktopOverride);
 }
 
-void FileBoxWatch::Run()
+BoxTransferResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const std::vector<StashedBoxItem>& items, const std::wstring& desktopOverride)
 {
-    constexpr DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
-    bool signaledReady = false;
-    auto markReady = [&] {
-        if (!signaledReady && readyEvent_) {
-            signaledReady = true;
-            SetEvent(readyEvent_);
-        }
-    };
+    BoxTransferResult res;
+    std::wstring cleanFolder, desktop;
+    if (!ResolveBoxAndDesktop(folder, desktopOverride, cleanFolder, desktop) || items.empty() || !EnsureDirectoryTree(cleanFolder))
+        return res;
 
-    while (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0) {
-        ResetEvent(ioEvent_);
-        overlapped_ = {};
-        overlapped_.hEvent = ioEvent_;
-        DWORD bytes = 0;
-        const BOOL ok =
-            ReadDirectoryChangesW(dirHandle_, buffer_.data(), DWORD(buffer_.size() * sizeof(DWORD)), FALSE, kFilter, &bytes, &overlapped_, nullptr);
-        if (!ok && GetLastError() != ERROR_IO_PENDING) {
-            markReady();
-            break;
+    std::vector<std::wstring> reserved;
+    std::unordered_set<std::wstring> seenDesktop;
+    for (const StashedBoxItem& item : items) {
+        if (!IsSafeFileNameSegment(item.desktopName) || !IsSafeFileNameSegment(item.boxName) || !seenDesktop.insert(FoldCase(item.desktopName)).second)
+            continue;
+        const std::wstring src = JoinPath(desktop, item.desktopName);
+        const DWORD attrs = GetFileAttributesW(src.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES)
+            continue;
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && IsSubPathOrEqual(cleanFolder, src)) {
+            ++res.failed;
+            continue;
         }
-        markReady();
-
-        const HANDLE handles[2] = {stopEvent_, ioEvent_};
-        bool ioDone = false;
-        while (!ioDone) {
-            const DWORD w = WaitForMultipleObjects(2, handles, FALSE, 250);
-            if (w == WAIT_OBJECT_0) {
-                CancelIoEx(dirHandle_, &overlapped_);
-                DWORD dummy = 0;
-                GetOverlappedResult(dirHandle_, &overlapped_, &dummy, TRUE);
-                return;
-            }
-            if (w == WAIT_OBJECT_0 + 1) {
-                ioDone = true;
-                break;
-            }
-            if (w != WAIT_TIMEOUT) {
-                CancelIoEx(dirHandle_, &overlapped_);
-                DWORD dummy = 0;
-                GetOverlappedResult(dirHandle_, &overlapped_, &dummy, TRUE);
-                return;
-            }
+        const std::wstring targetPath = UniqueChildPath(cleanFolder, item.boxName, &reserved);
+        if (TryFastMove(src, targetPath, attrs)) {
+            reserved.push_back(targetPath);
+            res.destPaths.push_back(targetPath);
+            ++res.succeeded;
+        } else {
+            ++res.failed;
         }
-        if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
-            CancelIoEx(dirHandle_, &overlapped_);
-            DWORD dummy = 0;
-            GetOverlappedResult(dirHandle_, &overlapped_, &dummy, TRUE);
-            return;
-        }
-
-        DWORD transferred = 0;
-        if (!GetOverlappedResult(dirHandle_, &overlapped_, &transferred, FALSE)) {
-            if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0)
-                return;
-            if (onChange_)
-                onChange_();
-            break;
-        }
-
-        if (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0 && onChange_)
-            onChange_();
     }
-    markReady();
+    if (res.succeeded > 0)
+        NotifyShellDirsUpdated({desktop, cleanFolder});
+    return res;
 }
 
 } // namespace atrium

@@ -1126,12 +1126,12 @@
   "Return to Desktop": "归还到桌面",
   "Move to \"%s\"": "移动到“%s”",
   "Move to Recycle Bin": "移至回收站",
-  "Remove managed box?": "移除托管文件盒？",
-  "Return files to Desktop & remove": "将文件归还桌面并移除",
-  "Keep folder on disk & remove": "保留磁盘文件夹并仅移除组件",
+  "Return to Desktop & Remove": "归还文件到桌面并移除",
+  "Stored in one Atrium Boxes folder; returns to Desktop on exit or removal": "文件统一收纳于 Atrium Boxes 目录；退出或删盒时自动归还桌面",
   "Always expanded": "常驻展开",
   "Auto-collapse header": "自动卷起到标题栏",
   "Hide at Top Edge": "设为顶部边缘隐藏",
+  "Hide at Bottom Edge": "设为底部边缘隐藏",
   "Hide at Left Edge": "设为左侧边缘隐藏",
   "Hide at Right Edge": "设为右侧边缘隐藏",
   "Move to screen edge to hide at edge": "拖到屏幕边缘后可隐藏到边缘",
@@ -1139,13 +1139,14 @@
   "Auto-align edge boxes": "多边缘盒自适应对齐",
   "Choose folder…": "选择文件夹…",
   "Open Folder": "打开文件夹",
+  "Open Shared Storage Folder": "打开文件盒存储目录",
   "Sort by Name": "按名称排序",
   "Sort by Date Modified": "按修改时间排序",
   "Sort by Type": "按类型排序",
   "New File Box": "新建文件盒",
   "Choose folder for File Box": "选择文件盒对应的文件夹",
-  "Compact folder box": "紧凑型桌面文件夹盒子",
-  "Roll-up desktop organizer": "可自动卷起的桌面文件收纳盒",
-  "Spacious workspace box": "大容量桌面工作区文件盒"
+  "Compact box; drag files in, or drag to screen edge to hide": "紧凑文件盒；拖入文件整理，拖到屏幕边缘可自动隐藏",
+  "Shared Atrium Boxes folder; returns files to Desktop on exit or removal": "共用 Atrium Boxes 目录；退出或删除盒子时文件自动归还桌面",
+  "Large box or external folder; dock at screen edges to auto-hide": "大容量文件盒，也可右键绑定外部文件夹或停靠边缘隐藏"
  }
 }

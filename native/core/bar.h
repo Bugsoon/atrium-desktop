@@ -97,6 +97,7 @@ public:
     RECT EntryRect(const std::wstring& key) const;
     // Screen rectangle of the glass shape.
     RECT BarRect() const;
+    int BaseBarWidthPx() const { return baseBarW_; }
     RECT WindowRect() const { return window_; }
     uint64_t DropBarId() const { return dropId_; }
     RECT DropBarRect() const;
@@ -329,7 +330,7 @@ private:
     int dragInsert_ = -1;
     int dragX_ = 0, grabDx_ = 0;
     // App strip metrics of the last layout (client px).
-    int appsLeft_ = 0, pitch_ = 1, plate_ = 0, shown_ = 0;
+    int appsLeft_ = 0, pitch_ = 1, plate_ = 0, shown_ = 0, baseBarW_ = 0;
     std::vector<std::wstring> hidden_; // apps behind the overflow entry
     int unread_ = 0;
     bool dnd_ = false;

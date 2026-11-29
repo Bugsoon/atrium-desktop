@@ -43,6 +43,7 @@ struct DesktopWidgets::Widget {
     bool drawerHiddenForGame = false;
     bool drawerHostMode = false;
     bool waitEdgeLeave = false;
+    bool removing = false;
     ULONGLONG lastScrollAt = 0;
     RECT lastTabRectPx{}, lastOpenHostRectPx{}, lastHostRectPx{};
     D2D1_RECT_F lastVisibleDip{};
@@ -87,6 +88,8 @@ const wchar_t* NameOf(WidgetKind kind);
 bool ParseKind(const std::wstring& name, WidgetKind& kind);
 std::wstring ClampText(std::wstring text, size_t max);
 std::wstring LocalCity();
+bool AppendUniqueManagedNames(std::vector<std::wstring>& dst, const std::vector<std::wstring>& add);
+bool RemoveManagedNames(std::vector<std::wstring>& dst, const std::vector<std::wstring>& rem);
 
 inline const wchar_t* SizeName(WidgetSize s) { return s == WidgetSize::Small ? L"small" : s == WidgetSize::Medium ? L"medium" : L"large"; }
 inline WidgetSize ParseSize(const std::wstring& s) { return s == L"large" ? WidgetSize::Large : s == L"medium" ? WidgetSize::Medium : WidgetSize::Small; }

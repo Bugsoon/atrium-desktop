@@ -9,6 +9,27 @@ namespace atrium {
 
 namespace {
 
+struct ScopedRgn {
+    HRGN h = nullptr;
+    explicit ScopedRgn(HRGN r = nullptr) : h(r) {}
+    ScopedRgn(const ScopedRgn&) = delete;
+    ScopedRgn& operator=(const ScopedRgn&) = delete;
+    ~ScopedRgn()
+    {
+        if (h)
+            DeleteObject(h);
+    }
+};
+
+bool PointInWindowRegion(HRGN rgn, int rgnKind, const RECT& rawRect, POINT pt)
+{
+    if (rgnKind == NULLREGION)
+        return false;
+    if (rgnKind == SIMPLEREGION || rgnKind == COMPLEXREGION)
+        return PtInRegion(rgn, pt.x - rawRect.left, pt.y - rawRect.top) != FALSE;
+    return true;
+}
+
 bool RectsIntersect(const RECT& a, const RECT& b, LONG& ow, LONG& oh)
 {
     ow = std::min(a.right, b.right) - std::max(a.left, b.left);
@@ -93,6 +114,16 @@ bool IsDesktopExposedAt(const std::vector<StackWindow>& windows, POINT pt, const
     return true;
 }
 
+bool WindowCoversScreenPoint(HWND hwnd, const RECT& rawRect, POINT pt)
+{
+    if (!hwnd || PtInRect(&rawRect, pt) == FALSE)
+        return false;
+    ScopedRgn rgn(CreateRectRgn(0, 0, 0, 0));
+    if (!rgn.h)
+        return true;
+    return PointInWindowRegion(rgn.h, GetWindowRgn(hwnd, rgn.h), rawRect, pt);
+}
+
 bool IsDesktopExposedAtPoints(const std::vector<POINT>& points, const RECT& monitorRect, const std::vector<HWND>& widgetHwnds)
 {
     if (points.empty())
@@ -100,6 +131,7 @@ bool IsDesktopExposedAtPoints(const std::vector<POINT>& points, const RECT& moni
     std::vector<bool> decided(points.size(), false);
     size_t remaining = points.size();
     const DWORD ownPid = GetCurrentProcessId();
+    ScopedRgn winRgn(CreateRectRgn(0, 0, 0, 0));
 
     for (HWND h = GetTopWindow(nullptr); h && remaining > 0; h = GetWindow(h, GW_HWNDNEXT)) {
         if (!IsWindowVisible(h) || IsIconic(h))
@@ -121,6 +153,22 @@ bool IsDesktopExposedAtPoints(const std::vector<POINT>& points, const RECT& moni
         DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
         if (cloaked != FALSE)
             continue;
+
+        const int rgnKind = winRgn.h ? GetWindowRgn(h, winRgn.h) : ERROR;
+        if (rgnKind == NULLREGION)
+            continue;
+        const bool hasCustomRgn = rgnKind == SIMPLEREGION || rgnKind == COMPLEXREGION;
+        if (hasCustomRgn) {
+            bool anyInRgn = false;
+            for (size_t i = 0; i < points.size(); ++i) {
+                if (!decided[i] && PtInRect(&raw, points[i]) != FALSE && PointInWindowRegion(winRgn.h, rgnKind, raw, points[i])) {
+                    anyInRgn = true;
+                    break;
+                }
+            }
+            if (!anyInRgn)
+                continue;
+        }
 
         StackWindow sw;
         sw.hwnd = h;
@@ -145,7 +193,7 @@ bool IsDesktopExposedAtPoints(const std::vector<POINT>& points, const RECT& moni
         sw.widget = std::ranges::find(widgetHwnds, h) != widgetHwnds.end();
 
         for (size_t i = 0; i < points.size(); ++i) {
-            if (decided[i])
+            if (decided[i] || (hasCustomRgn && !PointInWindowRegion(winRgn.h, rgnKind, raw, points[i])))
                 continue;
             if (IsRealDesktopHost(sw, monitorRect) && PtInRect(&sw.rect, points[i]) != FALSE) {
                 decided[i] = true;

@@ -41,7 +41,7 @@ void DesktopWidgets::ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT scre
 
     std::vector<Widget*> otherBoxes;
     for (auto& candidate : widgets_) {
-        if (candidate.get() != &w && candidate->kind == WidgetKind::FileBox && !candidate->content.folder.empty())
+        if (candidate.get() != &w && !candidate->removing && candidate->kind == WidgetKind::FileBox && !candidate->content.folder.empty())
             otherBoxes.push_back(candidate.get());
     }
 
@@ -64,10 +64,12 @@ void DesktopWidgets::ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT scre
 
     Widget* target = &w;
     std::wstring fullPath = it.fullPath;
+    std::wstring itemName = it.name;
     bool isDir = it.isDir;
     bool isShortcut = it.isShortcut;
-    menu->Open(std::move(entries), screenPt, MenuPlace::Below, [this, target, fullPath, isDir, isShortcut, otherBoxes](int cmd) {
-        if (!Has(target))
+    menu->Open(std::move(entries), screenPt, MenuPlace::Below,
+               [this, target, fullPath, itemName, isDir, isShortcut, otherBoxes](int cmd) {
+        if (!Has(target) || target->removing)
             return;
         if (cmd == kOpen) {
             LaunchRequest req;
@@ -112,34 +114,15 @@ void DesktopWidgets::ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT scre
         }
         if (cmd >= kMoveBase) {
             const size_t idx = size_t(cmd - kMoveBase);
-            if (idx < otherBoxes.size() && Has(otherBoxes[idx]))
-                QueueBoxTransfer(*otherBoxes[idx], {fullPath}, false, target);
+            if (idx < otherBoxes.size() && Has(otherBoxes[idx]) && !otherBoxes[idx]->removing) {
+                if (target->content.managed && otherBoxes[idx]->content.managed &&
+                    IsSamePath(target->content.folder, otherBoxes[idx]->content.folder)) {
+                    MoveManagedItemsInstant(*target, *otherBoxes[idx], {itemName});
+                } else {
+                    QueueBoxTransfer(*otherBoxes[idx], {fullPath}, false, target);
+                }
+            }
         }
-    });
-}
-
-void DesktopWidgets::ConfirmRemoveFileBox(Widget& w, POINT at)
-{
-    if (!menu) {
-        Remove(w);
-        return;
-    }
-    constexpr int kReturnFiles = 1, kKeepFolder = 2, kCancel = 3;
-    std::vector<MenuEntry> entries = {
-        {Tr(L"Remove managed box?"), 0, false, false, true},
-        {},
-        {Tr(L"Return files to Desktop & remove"), kReturnFiles},
-        {Tr(L"Keep folder on disk & remove"), kKeepFolder},
-        {Tr(L"Cancel"), kCancel},
-    };
-    Widget* target = &w;
-    menu->Open(std::move(entries), at, MenuPlace::Below, [this, target](int cmd) {
-        if (!Has(target))
-            return;
-        if (cmd == kReturnFiles)
-            QueueBoxRemoveManaged(*target, true);
-        else if (cmd == kKeepFolder)
-            Remove(*target);
     });
 }
 
@@ -164,6 +147,7 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
         kModeEdgeLeft,
         kModeEdgeRight,
         kModeEdgeTop,
+        kModeEdgeBottom,
         kRestoreDesktop,
         kAutoAlign,
         kSmall,
@@ -188,9 +172,13 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
     } else {
         entries.push_back({Tr(L"Always expanded"), kModeNone, cm == BoxCollapseMode::None});
         entries.push_back({Tr(L"Auto-collapse header"), kModeRollup, cm == BoxCollapseMode::Rollup});
-        const AdjacentEdges adj = DetectAdjacentEdges(VisualCol(w.col, w.size), w.row, WidgetCols(w.size), Cols(), barEdge_, true);
+        const bool bottomAllowed = CanDockAtBottomEdge(DrawerWorkArea(), Scale(), CurrentBottomDockAvoidance());
+        const AdjacentEdges adj = DetectAdjacentEdges(VisualCol(w.col, w.size), w.row, WidgetCols(w.size), WidgetRows(w.size), Cols(), Rows(),
+                                                      barEdge_, barVisible_, bottomAllowed);
         if (adj.top)
             entries.push_back({Tr(L"Hide at Top Edge"), kModeEdgeTop});
+        if (adj.bottom)
+            entries.push_back({Tr(L"Hide at Bottom Edge"), kModeEdgeBottom});
         if (adj.left)
             entries.push_back({Tr(L"Hide at Left Edge"), kModeEdgeLeft});
         if (adj.right)
@@ -206,7 +194,8 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
     entries.push_back({});
 
     entries.push_back({Tr(L"Choose folder…"), kChooseFolder});
-    entries.push_back({Tr(L"Open Folder"), kOpenFolder, false, w.content.folder.empty()});
+    entries.push_back({w.content.managed ? Tr(L"Open Shared Storage Folder") : Tr(L"Open Folder"), kOpenFolder, false,
+                       !w.content.managed && w.content.folder.empty()});
     entries.push_back({Tr(L"Refresh"), kRefresh});
     entries.push_back({Tr(L"Sort by Name"), kSortName, w.content.sortMode == BoxSortMode::Name});
     entries.push_back({Tr(L"Sort by Date Modified"), kSortModified, w.content.sortMode == BoxSortMode::Modified});
@@ -216,10 +205,10 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
     entries.push_back({Tr(L"Rename"), kRename});
     entries.push_back({Tr(L"New File Box"), kNewBox});
     entries.push_back({});
-    entries.push_back({Tr(L"Remove widget"), kRemove});
+    entries.push_back({w.content.managed ? Tr(L"Return to Desktop & Remove") : Tr(L"Remove widget"), kRemove});
 
     Widget* target = &w;
-    menu->Open(std::move(entries), screenPt, MenuPlace::Below, [this, target, screenPt](int cmd) {
+    menu->Open(std::move(entries), screenPt, MenuPlace::Below, [this, target](int cmd) {
         if (cmd == kNewBox) {
             AddFileBox();
             return;
@@ -228,7 +217,7 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
             SetDrawerAutoAlign(!drawerAutoAlign_);
             return;
         }
-        if (!Has(target))
+        if (!Has(target) || target->removing)
             return;
         Widget& wd = *target;
         switch (cmd) {
@@ -238,6 +227,20 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
         case kModeEdgeLeft: SetBoxCollapseMode(wd, BoxCollapseMode::EdgeLeft); break;
         case kModeEdgeRight: SetBoxCollapseMode(wd, BoxCollapseMode::EdgeRight); break;
         case kModeEdgeTop: SetBoxCollapseMode(wd, BoxCollapseMode::EdgeTop); break;
+        case kModeEdgeBottom: {
+            const RECT wa = DrawerWorkArea();
+            const RECT r = wd.surface ? wd.surface->Rect() : RECT{};
+            const LONG cx = (r.left + r.right) / 2;
+            float ratio = std::clamp(float(cx - wa.left) / float(std::max<long>(1, wa.right - wa.left)), 0.f, 1.f);
+            const BottomDockAvoidance dock = CurrentBottomDockAvoidance();
+            if (dock.hasBottomBar) {
+                const long dockCenter =
+                    (dock.barRectPx.right > dock.barRectPx.left) ? (dock.barRectPx.left + dock.barRectPx.right) / 2 : (wa.left + wa.right) / 2;
+                ratio = (cx < dockCenter) ? std::min(ratio, 0.49f) : std::max(ratio, 0.51f);
+            }
+            SetBoxCollapseMode(wd, BoxCollapseMode::EdgeBottom, ratio);
+            break;
+        }
         case kSmall:
         case kMedium:
         case kLarge:
@@ -249,6 +252,14 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
             break;
         case kChooseFolder: PickBoxFolder(wd); break;
         case kOpenFolder: {
+            if (wd.content.managed) {
+                const std::wstring root = AtriumBoxesRootDir();
+                if (!root.empty() && !IsSamePath(wd.content.folder, root))
+                    wd.content.folder = root;
+                StartBoxWatch(wd);
+            }
+            if (wd.content.folder.empty())
+                break;
             LaunchRequest req;
             req.target = wd.content.folder;
             req.verb = L"open";
@@ -267,8 +278,8 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
             break;
         case kRename: StartEdit(wd, -2); break;
         case kRemove:
-            if (wd.content.managed && !wd.content.boxItems.empty())
-                ConfirmRemoveFileBox(wd, screenPt);
+            if (wd.content.managed)
+                QueueBoxRemoveManaged(wd);
             else
                 Remove(wd);
             break;
@@ -293,14 +304,20 @@ void DesktopWidgets::PickBoxFolder(Widget& w)
         return;
     const std::wstring picked = NormalizeBoxFolderPath(raw);
     CoTaskMemFree(raw);
-    if (!Has(wp) || picked.empty())
+    if (!Has(wp) || wp->removing || picked.empty())
         return;
+    const bool wasManaged = w.content.managed;
+    const std::wstring oldFolder = w.content.folder;
+    std::vector<std::wstring> oldManaged = std::move(w.content.managedItems);
+    w.content.managedItems.clear();
     w.content.folder = picked;
     w.content.managed = false;
     if (w.content.title.empty() || w.content.title == Tr(L"File Box"))
         w.content.title = FileNameOfPath(picked);
     w.content.scroll = 0.f;
     InitFileBox(w, true);
+    if (wasManaged && !oldManaged.empty())
+        QueueBoxReturnNamed(oldFolder, std::move(oldManaged));
     if (IsEdgeDrawer(w))
         LayoutEdgeDrawers(false);
     Save();

@@ -216,12 +216,14 @@ bool TestSnapDetachAndGrid()
         return false;
     }
 
-    const AdjacentEdges topLeft = DetectAdjacentEdges(0, 0, 2, 10, BarEdge::Bottom, true);
-    const AdjacentEdges middle = DetectAdjacentEdges(3, 1, 2, 10, BarEdge::Bottom, true);
-    const AdjacentEdges topRightBlocked = DetectAdjacentEdges(8, 0, 2, 10, BarEdge::Right, true);
-    if (!Require(topLeft.top && topLeft.left && !topLeft.right, "top-left corner box detects top and left edges") ||
+    const AdjacentEdges topLeft = DetectAdjacentEdges(0, 0, 2, 1, 10, 6, BarEdge::Bottom, true, false);
+    const AdjacentEdges middle = DetectAdjacentEdges(3, 1, 2, 1, 10, 6, BarEdge::Bottom, true, true);
+    const AdjacentEdges topRightBlocked = DetectAdjacentEdges(8, 0, 2, 1, 10, 6, BarEdge::Right, true, true);
+    const AdjacentEdges bottomCorner = DetectAdjacentEdges(0, 5, 2, 1, 10, 6, BarEdge::Bottom, true, true);
+    if (!Require(topLeft.top && topLeft.left && !topLeft.right && !topLeft.bottom, "top-left corner box detects top and left edges") ||
         !Require(!middle.Any(), "middle box detects no adjacent edge") ||
-        !Require(topRightBlocked.top && !topRightBlocked.left && !topRightBlocked.right, "adjacent check skips Atrium bar edge")) {
+        !Require(topRightBlocked.top && !topRightBlocked.left && !topRightBlocked.right, "adjacent check skips Atrium bar edge") ||
+        !Require(bottomCorner.bottom && bottomCorner.left, "bottom-row corner detects bottom and left edges when allowed")) {
         return false;
     }
 
@@ -464,11 +466,280 @@ bool TestDesktopExposureCheck()
     return Require(!IsDesktopExposedAt({game, progman}, topCenter, mon), "borderless fullscreen app blocks edge hover");
 }
 
+bool TestStashAndRestoreDesktop()
+{
+    if (IsSafeFileNameSegment(L"") || IsSafeFileNameSegment(L".") || IsSafeFileNameSegment(L"..") || IsSafeFileNameSegment(L"a\\b") ||
+        IsSafeFileNameSegment(L"a/b") || IsSafeFileNameSegment(L"C:x") || !IsSafeFileNameSegment(L"笔记.txt")) {
+        return Require(false, "IsSafeFileNameSegment validates segments properly");
+    }
+
+    TempDirGuard tmp(L"atrium_filebox_stash_test");
+    const std::filesystem::path desktop = tmp.root / L"Desktop";
+    const std::filesystem::path box1 = tmp.root / L"Boxes\\Box1";
+    const std::filesystem::path box2 = tmp.root / L"Boxes\\Box2";
+    EnsureDirectoryTree(desktop.wstring());
+    EnsureDirectoryTree(box1.wstring());
+    EnsureDirectoryTree(box2.wstring());
+
+    WriteSampleFile(desktop / L"README.md", "existing desktop");
+    WriteSampleFile(box1 / L"README.md", "from box 1");
+    EnsureDirectoryTree((box1 / L"Docs").wstring());
+    WriteSampleFile(box1 / L"Docs\\Plan.txt", "plan");
+    WriteSampleFile(box2 / L"README.md", "from box 2");
+    WriteSampleFile(box2 / L"DeletedWhileClosed.txt", "transient");
+
+    const BoxStashResult stash1 = StashFolderFilesToDesktop(box1.wstring(), desktop.wstring());
+    const BoxStashResult stash2 = StashFolderFilesToDesktop(box2.wstring(), desktop.wstring());
+    if (!Require(stash1.moved == 2 && stash1.skipped == 0 && stash2.moved == 2 && stash2.skipped == 0,
+                 "stashing both boxes moves all items to desktop") ||
+        !Require(std::filesystem::exists(desktop / L"README (2).md") && std::filesystem::exists(desktop / L"README (3).md") &&
+                     std::filesystem::exists(desktop / L"Docs\\Plan.txt") && std::filesystem::exists(box1) && std::filesystem::exists(box2) &&
+                     EnumerateBoxFolder(box1.wstring(), BoxSortMode::Name).empty() &&
+                     EnumerateBoxFolder(box2.wstring(), BoxSortMode::Name).empty(),
+                 "stashed conflicts auto-rename and keep empty box folders") ||
+        !Require(std::filesystem::exists(desktop / L"README.md"), "existing desktop README.md remains untouched")) {
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(desktop / L"DeletedWhileClosed.txt", ec);
+
+    const BoxTransferResult restore1 = RestoreBoxFilesFromDesktop(box1.wstring(), stash1.items, desktop.wstring());
+    const BoxTransferResult restore2 = RestoreBoxFilesFromDesktop(box2.wstring(), stash2.items, desktop.wstring());
+    if (!Require(restore1.succeeded == 2 && restore1.failed == 0 && restore2.succeeded == 1 && restore2.failed == 0,
+                 "restore moves surviving stashed items back and skips deleted ones") ||
+        !Require(std::filesystem::exists(box1 / L"README.md") && std::filesystem::exists(box1 / L"Docs\\Plan.txt") &&
+                     std::filesystem::exists(box2 / L"README.md") && !std::filesystem::exists(desktop / L"README (2).md") &&
+                     !std::filesystem::exists(desktop / L"README (3).md"),
+                 "restored files regain original box names cleanly")) {
+        return false;
+    }
+
+    std::ifstream checkDesktop(desktop / L"README.md", std::ios::binary);
+    std::ifstream checkBox1(box1 / L"README.md", std::ios::binary);
+    std::ifstream checkBox2(box2 / L"README.md", std::ios::binary);
+    std::string dBytes, b1Bytes, b2Bytes;
+    std::getline(checkDesktop, dBytes);
+    std::getline(checkBox1, b1Bytes);
+    std::getline(checkBox2, b2Bytes);
+    return Require(dBytes == "existing desktop" && b1Bytes == "from box 1" && b2Bytes == "from box 2",
+                   "existing desktop and per-box contents stay isolated across stash/restore");
+}
+
+bool TestBottomEdgeAndDockAvoidance()
+{
+    if (!Require(ParseBoxCollapseMode(L"edge-bottom") == BoxCollapseMode::EdgeBottom, "parse edge-bottom") ||
+        !Require(std::wstring(BoxCollapseModeName(BoxCollapseMode::EdgeBottom)) == L"edge-bottom", "name edge-bottom") ||
+        !Require(IsEdgeDrawerMode(BoxCollapseMode::EdgeBottom) && IsHorizontalEdgeDrawer(BoxCollapseMode::EdgeBottom) &&
+                     !IsVerticalEdgeDrawer(BoxCollapseMode::EdgeBottom),
+                 "edge-bottom classifies as horizontal edge drawer")) {
+        return false;
+    }
+
+    const RECT work{0, 0, 1280, 900};
+    auto singleBottom = [&](float expandT) {
+        return ResolveEdgeDrawersLayout({{0, BoxCollapseMode::EdgeBottom, 0, 0.5f, 344.f, 164.f, expandT, L"Bottom"}}, work, 1.f, true)[0];
+    };
+    const EdgeDrawerLayout open = singleBottom(1.f);
+    const EdgeDrawerLayout cap = singleBottom(kBoxEdgeCapsulePhase);
+    const EdgeDrawerLayout slide = singleBottom(kBoxEdgeCapsulePhase * 0.5f);
+    const EdgeDrawerLayout hidden = singleBottom(0.f);
+
+    if (!Require(open.openHostRectPx.bottom == work.bottom - long(kBoxDrawerEdgeOffsetDip) &&
+                     (open.openHostRectPx.bottom - open.openHostRectPx.top) == 164 && Near(open.opacity, 1.f),
+                 "edge-bottom anchors open panel upward from bottom edge") ||
+        !Require(Near(cap.visibleInHost.bottom - cap.visibleInHost.top, kBoxCapsuleThickness) && Near(cap.visibleInHost.bottom, 164.f) &&
+                     Near(cap.cornerRadiusDip, 19.f),
+                 "edge-bottom collapses to bottom-anchored capsule before hiding") ||
+        !Require(slide.hostRectPx.top > slide.openHostRectPx.top && slide.opacity > 0.35f && slide.opacity < 0.65f,
+                 "edge-bottom stage 2 slides capsule downward while fading") ||
+        !Require(hidden.tabRectPx.bottom == work.bottom && (hidden.tabRectPx.bottom - hidden.tabRectPx.top) == long(kBoxEdgeTriggerDip),
+                 "edge-bottom keeps flush 6 DIP bottom trigger strip")) {
+        return false;
+    }
+
+    const RECT keepBottom = EdgeKeepOpenRect(BoxCollapseMode::EdgeBottom, open.openHostRectPx, work);
+    if (!Require(keepBottom.bottom == work.bottom && keepBottom.top == open.openHostRectPx.top, "EdgeKeepOpenRect bridges gap down to bottom") ||
+        !Require(!ShouldDetachFromEdge(BoxCollapseMode::EdgeBottom, POINT{500, 870}, work, 1.f) &&
+                     ShouldDetachFromEdge(BoxCollapseMode::EdgeBottom, POINT{500, 830}, work, 1.f),
+                 "edge-bottom detaches cleanly past 48 DIP upward pull")) {
+        return false;
+    }
+
+    const BottomDockAvoidance wideDock{true, RECT{120, 830, 1160, 900}, 1040};
+    if (!Require(!CanDockAtBottomEdge(work, 1.f, wideDock), "wide base Dock disables bottom-edge docking") ||
+        !Require(!DetectEdgeSnap(POINT{60, 895}, RECT{40, 730, 384, 894}, work, 1.f, BarEdge::Bottom, true, wideDock).has_value(),
+                 "snap refuses bottom edge when base Dock leaves insufficient room")) {
+        return false;
+    }
+
+    const RECT fullWork{0, 0, 1920, 1080};
+    const BottomDockAvoidance modDock{true, RECT{660, 1010, 1260, 1080}, 480};
+    if (!Require(CanDockAtBottomEdge(fullWork, 1.f, modDock), "moderate base Dock leaves room on sides for bottom edge") ||
+        !Require(!DetectEdgeSnap(POINT{960, 1075}, RECT{780, 910, 1124, 1074}, fullWork, 1.f, BarEdge::Bottom, true, modDock).has_value(),
+                 "cursor over bottom Dock does not snap to bottom edge")) {
+        return false;
+    }
+    const auto leftSnap = DetectEdgeSnap(POINT{200, 1075}, RECT{40, 910, 384, 1074}, fullWork, 1.f, BarEdge::Bottom, true, modDock);
+    if (!Require(leftSnap.has_value() && *leftSnap == BoxCollapseMode::EdgeBottom, "cursor on clear bottom-left span snaps to EdgeBottom"))
+        return false;
+
+    const auto splitBottom = ResolveEdgeDrawersLayout(
+        {
+            {1, BoxCollapseMode::EdgeBottom, 0, 0.15f, 344.f, 164.f, 1.f, L"LeftSide"},
+            {2, BoxCollapseMode::EdgeBottom, 1, 0.85f, 344.f, 164.f, 1.f, L"RightSide"},
+        },
+        fullWork, 1.f, true, modDock);
+    if (!Require(splitBottom.size() == 2 && splitBottom[0].tabRectPx.right < modDock.barRectPx.left &&
+                     splitBottom[0].openHostRectPx.right < modDock.barRectPx.left && splitBottom[1].tabRectPx.left > modDock.barRectPx.right &&
+                     splitBottom[1].openHostRectPx.left > modDock.barRectPx.right,
+                 "bottom drawers split cleanly around live bottom Dock rect")) {
+        return false;
+    }
+
+    const auto centerSnapNoBar = DetectEdgeSnap(POINT{960, 1075}, RECT{780, 910, 1124, 1074}, fullWork, 1.f, BarEdge::Bottom, false);
+    return Require(centerSnapNoBar.has_value() && *centerSnapNoBar == BoxCollapseMode::EdgeBottom,
+                   "bottom center snaps freely when Dock is disabled");
+}
+
+bool TestFlatPoolAndSafeDirCleanup()
+{
+    TempDirGuard tmp(L"atrium_flat_pool_test");
+    const std::filesystem::path emptyDir = tmp.root / L"EmptyBox";
+    const std::filesystem::path metaOnlyDir = tmp.root / L"MetaOnlyBox";
+    const std::filesystem::path guardedDir = tmp.root / L"GuardedBox";
+    EnsureDirectoryTree(emptyDir.wstring());
+    EnsureDirectoryTree(metaOnlyDir.wstring());
+    EnsureDirectoryTree(guardedDir.wstring());
+    WriteSampleFile(metaOnlyDir / L"desktop.ini", "ini");
+    SetFileAttributesW((metaOnlyDir / L"desktop.ini").c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    WriteSampleFile(metaOnlyDir / L"Thumbs.db", "thumbs");
+    WriteSampleFile(guardedDir / L"hidden_user.txt", "keepme");
+    SetFileAttributesW((guardedDir / L"hidden_user.txt").c_str(), FILE_ATTRIBUTE_HIDDEN);
+
+    if (!Require(RemoveEmptyBoxDirectory(emptyDir.wstring()) && !std::filesystem::exists(emptyDir), "RemoveEmptyBoxDirectory deletes empty dir") ||
+        !Require(RemoveEmptyBoxDirectory(metaOnlyDir.wstring()) && !std::filesystem::exists(metaOnlyDir),
+                 "RemoveEmptyBoxDirectory removes shell metadata-only dir") ||
+        !Require(!RemoveEmptyBoxDirectory(guardedDir.wstring()) && std::filesystem::exists(guardedDir / L"hidden_user.txt"),
+                 "RemoveEmptyBoxDirectory preserves dir with hidden user file")) {
+        return false;
+    }
+
+    const std::filesystem::path desktop = tmp.root / L"Desktop";
+    const std::filesystem::path pool = tmp.root / L"Atrium Boxes";
+    EnsureDirectoryTree(desktop.wstring());
+    EnsureDirectoryTree(pool.wstring());
+    WriteSampleFile(pool / L"box1.txt", "one");
+    WriteSampleFile(pool / L"box2.txt", "two");
+    WriteSampleFile(pool / L"desktop.ini", "ini");
+    SetFileAttributesW((pool / L"desktop.ini").c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+
+    FileBoxWatch watch;
+    if (!Require(watch.Start(pool.wstring(), []() {}), "FileBoxWatch attaches to shared flat pool"))
+        return false;
+
+    const BoxTransferResult ret1 = ReturnNamedFilesToDesktop(pool.wstring(), {L"box1.txt"}, desktop.wstring(), false);
+    if (!Require(ret1.succeeded == 1 && std::filesystem::exists(desktop / L"box1.txt") && std::filesystem::exists(pool / L"box2.txt") &&
+                     std::filesystem::exists(pool),
+                 "removing first managed box returns only its items and keeps pool for remaining boxes")) {
+        return false;
+    }
+
+    watch.Stop();
+    const BoxTransferResult ret2 = ReturnNamedFilesToDesktop(pool.wstring(), {L"box2.txt"}, desktop.wstring(), true);
+    if (!Require(ret2.succeeded == 1 && std::filesystem::exists(desktop / L"box2.txt") && !std::filesystem::exists(pool),
+                 "stopping watch before removing last box deletes empty shared pool directory cleanly")) {
+        return false;
+    }
+
+    EnsureDirectoryTree(pool.wstring());
+    WriteSampleFile(desktop / L"Shared.txt", "desktopcopy");
+    WriteSampleFile(pool / L"Shared.txt", "inboxa");
+    WriteSampleFile(pool / L"KeepInB.txt", "inboxb");
+    const BoxStashResult stashA = StashNamedFilesToDesktop(pool.wstring(), {L"Shared.txt"}, desktop.wstring());
+    if (!Require(stashA.moved == 1 && std::filesystem::exists(desktop / L"Shared (2).txt") && std::filesystem::exists(pool / L"KeepInB.txt"),
+                 "StashNamedFilesToDesktop moves only owned item and auto-renames desktop conflict")) {
+        return false;
+    }
+    const BoxTransferResult restoreA = RestoreBoxFilesFromDesktop(pool.wstring(), stashA.items, desktop.wstring());
+    return Require(restoreA.succeeded == 1 && std::filesystem::exists(pool / L"Shared.txt") && !std::filesystem::exists(desktop / L"Shared (2).txt") &&
+                       std::filesystem::exists(desktop / L"Shared.txt"),
+                   "RestoreBoxFilesFromDesktop restores box file without clobbering desktop file");
+}
+
+bool TestWindowRegionCoverage()
+{
+    struct RegionWindowGuard {
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        const wchar_t* cls = L"AtriumTestRegionWin";
+        bool registered = false;
+        HWND hwnd = nullptr;
+        ~RegionWindowGuard()
+        {
+            if (hwnd)
+                DestroyWindow(hwnd);
+            if (registered)
+                UnregisterClassW(cls, inst);
+        }
+    } guard;
+
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.hInstance = guard.inst;
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = guard.cls;
+    guard.registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    if (!Require(guard.registered, "register temp window class for region test"))
+        return false;
+
+    guard.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, guard.cls, L"", WS_POPUP, 200, 900, 1520, 180, nullptr, nullptr, guard.inst, nullptr);
+    RECT raw{};
+    if (!Require(guard.hwnd != nullptr && GetWindowRect(guard.hwnd, &raw) != FALSE, "create temp popup window and read raw rect"))
+        return false;
+
+    if (!Require(WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 760, raw.top + 100}) &&
+                     WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 100, raw.top + 100}) &&
+                     !WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left - 10, raw.top + 100}),
+                 "window without region covers entire raw rect")) {
+        return false;
+    }
+
+    HRGN pill = CreateRectRgn(560, 40, 960, 160);
+    if (!Require(pill != nullptr, "create center pill HRGN"))
+        return false;
+    if (SetWindowRgn(guard.hwnd, pill, FALSE) == 0) {
+        DeleteObject(pill);
+        return Require(false, "SetWindowRgn center pill succeeds");
+    }
+    if (!Require(WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 760, raw.top + 100}) &&
+                     !WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 150, raw.top + 100}) &&
+                     !WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 1350, raw.top + 100}) &&
+                     !WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 760, raw.top + 10}) &&
+                     !WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 760, raw.top + 170}),
+                 "clipped window region covers center pill only and excludes transparent side wings")) {
+        return false;
+    }
+
+    HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0);
+    if (!Require(emptyRgn != nullptr, "create empty HRGN"))
+        return false;
+    if (SetWindowRgn(guard.hwnd, emptyRgn, FALSE) == 0) {
+        DeleteObject(emptyRgn);
+        return Require(false, "SetWindowRgn empty region succeeds");
+    }
+    if (!Require(!WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 760, raw.top + 100}), "empty window region covers no points"))
+        return false;
+
+    SetWindowRgn(guard.hwnd, nullptr, FALSE);
+    return Require(WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 150, raw.top + 100}),
+                   "clearing window region restores full rect coverage");
+}
+
 } // namespace
 
 int main()
 {
     const bool ok = TestModeParsers() && TestRollupGeometry() && TestEdgeDrawerAutoAlignAndShrink() && TestSnapDetachAndGrid() &&
-                    TestFilesystemOperations() && TestFileBoxWatch() && TestDesktopExposureCheck();
+                    TestFilesystemOperations() && TestFileBoxWatch() && TestDesktopExposureCheck() && TestStashAndRestoreDesktop() &&
+                    TestBottomEdgeAndDockAvoidance() && TestFlatPoolAndSafeDirCleanup() && TestWindowRegionCoverage();
     return ok ? 0 : 1;
 }

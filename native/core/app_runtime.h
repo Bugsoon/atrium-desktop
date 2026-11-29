@@ -133,6 +133,7 @@ struct AppState {
     HPOWERNOTIFY brightnessNotify = nullptr;
     HDEVNOTIFY usbNotify = nullptr; // volume interface events, for the USB card
     std::wstring readyEvent;
+    bool sessionEnding = false;
 };
 
 extern AppState g_app;

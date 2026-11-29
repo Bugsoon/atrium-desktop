@@ -79,15 +79,7 @@ DesktopWidgets::~DesktopWidgets()
     photoCv_.notify_one();
     if (photoWorker_.joinable())
         photoWorker_.join();
-    fileCancel_.store(true, std::memory_order_release);
-    {
-        std::lock_guard g(fileMu_);
-        fileStop_ = true;
-        fileJobs_.clear();
-    }
-    fileCv_.notify_all();
-    if (fileWorker_.joinable())
-        fileWorker_.join();
+    StopFileWorker();
     if (host_)
         DestroyWindow(host_);
     if (oleReady_) {
@@ -107,6 +99,8 @@ void DesktopWidgets::SetEnabled(bool on)
             onStatusRequest();
         SampleSystem();
         Load();
+        MigrateLegacyManagedBoxes();
+        RestoreStashedBoxesFromDesktop();
         Build();
         const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnWinEvent, 0, 0, flags);
@@ -134,6 +128,11 @@ void DesktopWidgets::SetEnabled(bool on)
         KillTimer(host_, kBoxWatchTimer);
         if (KillTimer(host_, kSaveTimer))
             Save(); // typing not saved yet
+        for (auto& w : widgets_)
+            TeardownFileBox(*w);
+        StopFileWorker();
+        if (!skipStashOnExit_)
+            StashManagedBoxesToDesktop();
         Clear();
         Log(L"widgets: off");
     }
@@ -178,17 +177,36 @@ void DesktopWidgets::SetOnRight(bool onRight)
             Place(*w, true);
 }
 
-void DesktopWidgets::SetBarEdge(BarEdge edge)
+void DesktopWidgets::SetBarEdge(BarEdge edge) { SetBarMetrics(barVisible_, edge, barRectPx_, baseBarWidthPx_); }
+
+void DesktopWidgets::SetBarMetrics(bool visible, BarEdge edge, RECT barRectPx, int baseBarWidthPx)
 {
-    if (edge == barEdge_)
+    if (visible == barVisible_ && edge == barEdge_ && EqualRect(&barRectPx, &barRectPx_) && baseBarWidthPx == baseBarWidthPx_)
         return;
+    const bool gridAffectChanged = visible != barVisible_ || edge != barEdge_;
+    barVisible_ = visible;
     barEdge_ = edge;
-    if (enabled_) {
+    barRectPx_ = barRectPx;
+    baseBarWidthPx_ = baseBarWidthPx;
+    if (!enabled_)
+        return;
+
+    if (!CanDockAtBottomEdge(DrawerWorkArea(), Scale(), CurrentBottomDockAvoidance())) {
+        std::vector<Widget*> restoreBottom;
+        for (auto& w : widgets_) {
+            if (w->kind == WidgetKind::FileBox && w->content.collapseMode == BoxCollapseMode::EdgeBottom)
+                restoreBottom.push_back(w.get());
+        }
+        for (Widget* w : restoreBottom)
+            SetBoxCollapseMode(*w, BoxCollapseMode::Rollup);
+    }
+
+    if (gridAffectChanged) {
         for (auto& w : widgets_)
             if (!IsEdgeDrawer(*w))
                 Place(*w, true);
-        LayoutEdgeDrawers(false);
     }
+    LayoutEdgeDrawers(false);
 }
 
 // ---- windows -----------------------------------------------------------------
@@ -638,12 +656,20 @@ void DesktopWidgets::Paint(Widget& w, Canvas& c)
         GetLocalTime(&world_.now);
         if (IsVerticalEdgeDrawer(w.content.collapseMode)) {
             const float faceAlpha = std::clamp((visW - 56.f) / 64.f, 0.f, 1.f);
+            const float fullW = WidgetWidth(w.size);
+            const float slideDx = (w.content.collapseMode == BoxCollapseMode::EdgeLeft) ? (visW - fullW) : 0.f;
             if (faceAlpha > 0.01f) {
-                c.BeginGroup(faceAlpha, 1.f, 0.f, 0.f);
-                PaintFileBoxSized(c, w.size, material_, w.content, world_, WidgetWidth(w.size), visH, w.hits);
+                c.BeginGroup(faceAlpha, 1.f, 0.f, 0.f, slideDx, 0.f);
+                PaintFileBoxSized(c, w.size, material_, w.content, world_, fullW, visH, w.hits);
                 c.EndGroup();
-                if (faceAlpha < 0.8f)
+                if (faceAlpha < 0.8f) {
                     w.hits.clear();
+                } else if (slideDx != 0.f) {
+                    for (WidgetHit& h : w.hits) {
+                        h.rect.left += slideDx;
+                        h.rect.right += slideDx;
+                    }
+                }
             } else {
                 w.hits.clear();
                 if (material_ == WidgetMaterial::Color)
