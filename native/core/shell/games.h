@@ -33,6 +33,10 @@ inline bool IsGamePidCacheValid(ULONGLONG nowMs, ULONGLONG expiresAtMs, uint64_t
 // The stageExcluded entries that are paths (folders end in a backslash): games the user marked.
 void SetUserGames(const std::vector<std::wstring>& entries);
 bool IsGameWindow(HWND window);
+// `window`'s game as an entry of the stageExcluded list, as the settings app's "find games" writes it:
+// its store library folder (...\steamapps\common\<game>\ with the slash), else its program's path. Empty when
+// it is not a game, or the user's list has it already.
+std::wstring GameListEntry(HWND window);
 // The window in front on `monitor` is a game filling it (or the screen is held exclusively).
 bool GameInFront(HMONITOR monitor);
 

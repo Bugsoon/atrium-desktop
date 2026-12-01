@@ -113,6 +113,8 @@ std::map<std::wstring, PackageInfo> CollectInstalledPackages()
 struct ShortcutIndex {
     std::map<std::wstring, int64_t> byTarget;
     std::map<std::wstring, int64_t> byName;
+    std::map<std::pair<std::wstring, std::wstring>, std::wstring> workDirByTargetArgs;
+    std::map<std::wstring, std::wstring> workDirByTarget;
     std::set<std::wstring> systemTargets;
     std::set<std::wstring> systemNames;
     std::vector<CatalogApp> shortcuts;
@@ -209,7 +211,26 @@ std::wstring PropVariantText(IPropertyStore* props, const PROPERTYKEY& key)
     return out;
 }
 
-void ReadShortcutEntry(const std::wstring& link, std::wstring& expandedTarget, std::wstring& args, std::wstring& aumid)
+std::wstring CleanShortcutWorkDir(std::wstring raw)
+{
+    auto trim = [](std::wstring& s) {
+        while (!s.empty() && std::iswspace(static_cast<wint_t>(s.back())))
+            s.pop_back();
+        size_t first = 0;
+        while (first < s.size() && std::iswspace(static_cast<wint_t>(s[first])))
+            ++first;
+        if (first > 0)
+            s.erase(0, first);
+    };
+    trim(raw);
+    if (raw.size() >= 2 && raw.front() == L'"' && raw.back() == L'"') {
+        raw = raw.substr(1, raw.size() - 2);
+        trim(raw);
+    }
+    return raw.empty() ? std::wstring{} : ExpandKnownEnvFolders(raw);
+}
+
+void ReadShortcutEntry(const std::wstring& link, std::wstring& expandedTarget, std::wstring& args, std::wstring& aumid, std::wstring& workDir)
 {
     winrt::com_ptr<IShellLinkW> shell;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(shell.put()))) ||
@@ -235,6 +256,9 @@ void ReadShortcutEntry(const std::wstring& link, std::wstring& expandedTarget, s
     wchar_t rawArgs[1024] = {};
     if (SUCCEEDED(shell->GetArguments(rawArgs, static_cast<int>(std::size(rawArgs)))))
         args = rawArgs;
+    wchar_t rawDir[1024] = {};
+    if (SUCCEEDED(shell->GetWorkingDirectory(rawDir, static_cast<int>(std::size(rawDir)))) && rawDir[0])
+        workDir = CleanShortcutWorkDir(rawDir);
 }
 
 bool ValidDesktopShortcutTarget(const std::wstring& target, const std::wstring& windowsDir, bool isAppRef)
@@ -277,20 +301,24 @@ void IndexShortcutFolder(const KNOWNFOLDERID& id, ShortcutIndex& index, const st
             index.systemNames.insert(Fold(displayName));
         }
         const bool isAppRef = Fold(file).ends_with(L".appref-ms");
-        std::wstring expandedTarget = isAppRef ? link : L"", args, aumid;
+        std::wstring expandedTarget = isAppRef ? link : L"", args, aumid, workDir;
         if (!isAppRef)
-            ReadShortcutEntry(link, expandedTarget, args, aumid);
+            ReadShortcutEntry(link, expandedTarget, args, aumid, workDir);
         if (desktopGuard && !ValidDesktopShortcutTarget(expandedTarget, windowsDir, isAppRef))
             continue;
         const std::wstring folded = Fold(expandedTarget);
         if (!desktopGuard)
             RecordEarliest(index.byTarget, folded, t);
+        if (!workDir.empty() && !folded.empty()) {
+            index.workDirByTargetArgs.try_emplace({folded, NormalizeCatalogArgs(args)}, workDir);
+            index.workDirByTarget.try_emplace(folded, workDir);
+        }
         if (IsCatalogTargetMissing(expandedTarget))
             continue;
         if (inSystem && !folded.empty())
             index.systemTargets.insert(folded);
         if (!expandedTarget.empty() || !aumid.empty())
-            index.shortcuts.push_back(CatalogApp{displayName, link, aumid, expandedTarget, args, t, inSystem});
+            index.shortcuts.push_back(CatalogApp{displayName, link, aumid, expandedTarget, args, t, inSystem, false, workDir});
     }
 }
 
@@ -308,6 +336,15 @@ std::wstring ProgramFilesVendor(const std::wstring& target)
 
 void StampApp(CatalogApp& app, const std::map<std::wstring, PackageInfo>& packages, const ShortcutIndex& index, const std::wstring& windowsDir)
 {
+    if (app.workDir.empty()) {
+        const std::wstring lookupTarget = Fold(!app.target.empty() ? app.target : (IsPath(app.id) ? app.id : std::wstring{}));
+        if (!lookupTarget.empty()) {
+            if (auto it = index.workDirByTargetArgs.find({lookupTarget, NormalizeCatalogArgs(app.args)}); it != index.workDirByTargetArgs.end())
+                app.workDir = it->second;
+            else if (auto fallbackIt = index.workDirByTarget.find(lookupTarget); fallbackIt != index.workDirByTarget.end())
+                app.workDir = fallbackIt->second;
+        }
+    }
     const std::wstring foldedId = Fold(app.id), foldedAumid = Fold(app.aumid);
     const std::wstring& aumid = app.aumid.empty() ? app.id : app.aumid;
     app.microsoft = IsBuiltInMicrosoftApp(foldedId, foldedAumid);

@@ -1,28 +1,145 @@
 // Windows notifications as Atrium cards, through UserNotificationListener
 // (on by default since v0.6, D24). Unpackaged processes cannot subscribe to its
-// change event, so a worker thread reads the toast list every second and posts
-// new toasts, and toasts whose text changed, to the UI thread. The first read
-// only records what is already there. While access is unavailable, it checks
-// for access changes every ten seconds instead of ending the reader.
-// It never dismisses or changes anything
-// in Windows, so the system banners still appear unless the user turns an
-// app's banners off in Windows (keeping it in the notification centre).
+// NotificationChanged event, so a worker thread watches WPN's database
+// directory for changes and only polls on change (plus a low-frequency fallback),
+// avoiding the continuous 1 Hz GetNotificationsAsync polling that triggers WpnUserService
+// database writes on Windows 11. The first read only records what is already there.
+// While access is unavailable, it checks for access changes every 30 seconds instead
+// of ending the reader. It never dismisses or changes anything in Windows, so the
+// system banners still appear unless the user turns an app's banners off in Windows
+// (keeping it in the notification centre).
 #pragma once
 
 #include "notice.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace atrium {
+
+inline constexpr DWORD kWpnDebounceMs = 200;
+inline constexpr ULONGLONG kWpnSelfEchoMs = 400;
+inline constexpr ULONGLONG kWpnIdleFallbackMs = 300000;
+inline constexpr ULONGLONG kWpnRecentFallbackMs = 30000;
+inline constexpr ULONGLONG kWpnNoWatchPollMs = 5000;
+inline constexpr ULONGLONG kWpnDeniedRetryMs = 30000;
+inline constexpr ULONGLONG kWpnWatchRetryMs = 60000;
+
+inline bool IsWpnDatabaseFile(std::wstring_view fileName)
+{
+    const size_t slash = fileName.find_last_of(L"\\/");
+    if (slash != std::wstring_view::npos)
+        fileName.remove_prefix(slash + 1);
+    auto equalsAsciiNoCase = [](std::wstring_view a, std::wstring_view b) {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const wchar_t ca = (a[i] >= L'A' && a[i] <= L'Z') ? wchar_t(a[i] + (L'a' - L'A')) : a[i];
+            if (ca != b[i])
+                return false;
+        }
+        return true;
+    };
+    return equalsAsciiNoCase(fileName, L"wpndatabase.db") || equalsAsciiNoCase(fileName, L"wpndatabase.db-wal") ||
+           equalsAsciiNoCase(fileName, L"wpndatabase.db-journal");
+}
+
+inline ULONGLONG WpnNoOpBackoffMs(int noOpStreak)
+{
+    if (noOpStreak <= 0)
+        return kWpnSelfEchoMs;
+    if (noOpStreak == 1)
+        return 5000;
+    if (noOpStreak == 2)
+        return 15000;
+    if (noOpStreak == 3)
+        return 45000;
+    return 120000;
+}
+
+inline ULONGLONG NextWpnSuppressUntil(ULONGLONG afterPollTick, ULONGLONG oldSuppressUntil, bool triggeredByDir, bool changed, int& noOpStreak)
+{
+    if (changed) {
+        noOpStreak = 0;
+        return afterPollTick + kWpnSelfEchoMs;
+    }
+    if (triggeredByDir) {
+        ++noOpStreak;
+        return afterPollTick + WpnNoOpBackoffMs(noOpStreak);
+    }
+    if (afterPollTick >= oldSuppressUntil)
+        noOpStreak = 0;
+    return std::max(oldSuppressUntil, afterPollTick + kWpnSelfEchoMs);
+}
+
+struct WpnWatchErrorAction {
+    bool keepPending = false;
+    bool reissue = false;
+    bool close = false;
+    bool rescanNeeded = false;
+};
+
+inline WpnWatchErrorAction ClassifyWpnWatchError(DWORD err)
+{
+    if (err == ERROR_IO_INCOMPLETE)
+        return {.keepPending = true};
+    if (err == ERROR_NOTIFY_ENUM_DIR)
+        return {.reissue = true, .rescanNeeded = true};
+    return {.close = true};
+}
+
+struct WpnWatchConsumeResult {
+    bool dbChanged = false;
+    bool rescanNeeded = false;
+};
+
+inline WpnWatchConsumeResult ClassifyWpnWatchCompletion(DWORD bytes, bool dbChanged)
+{
+    if (bytes == 0)
+        return {.dbChanged = false, .rescanNeeded = true};
+    return {.dbChanged = dbChanged, .rescanNeeded = false};
+}
+
+struct WpnPendingDirState {
+    bool hasPendingDirPoll = false;
+    bool pendingRescan = false;
+    ULONGLONG pendingPollAt = 0;
+};
+
+inline void ApplyWpnWatchConsume(WpnPendingDirState& state, WpnWatchConsumeResult consume, ULONGLONG nowTick, ULONGLONG suppressDirUntil)
+{
+    if (consume.rescanNeeded) {
+        if (!state.pendingRescan) {
+            state.pendingRescan = true;
+            state.hasPendingDirPoll = true;
+            state.pendingPollAt = nowTick + kWpnDebounceMs;
+        }
+        return;
+    }
+    if (consume.dbChanged && nowTick >= suppressDirUntil && !state.hasPendingDirPoll) {
+        state.hasPendingDirPoll = true;
+        state.pendingPollAt = nowTick + kWpnDebounceMs;
+    }
+}
+
+inline DWORD NextWpnWaitMs(ULONGLONG nowTick, bool watchActive, bool hasPendingDirPoll, ULONGLONG pendingPollAt, ULONGLONG lastPollAt, bool hasActiveToast)
+{
+    if (hasPendingDirPoll)
+        return pendingPollAt > nowTick ? DWORD(std::min<ULONGLONG>(pendingPollAt - nowTick, INFINITE - 1)) : 0;
+    const ULONGLONG fallback = !watchActive ? kWpnNoWatchPollMs : (hasActiveToast ? kWpnRecentFallbackMs : kWpnIdleFallbackMs);
+    const ULONGLONG due = lastPollAt + fallback;
+    return due > nowTick ? DWORD(std::min<ULONGLONG>(due - nowTick, INFINITE - 1)) : 0;
+}
 
 struct SeenToast {
     size_t hash = 0;

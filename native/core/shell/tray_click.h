@@ -150,7 +150,8 @@ inline bool ShouldObserveUnattributedMenu(bool nativeMenu, bool accessDenied, bo
 
 inline bool IsHoverPopupStyle(LONG_PTR style, LONG_PTR exStyle, bool nativeMenu, const RECT& rect, const RECT& monitorWork)
 {
-    if ((exStyle & WS_EX_APPWINDOW) != 0 || (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0)
+    // A tool window's minimize/maximize bits mean nothing (Qt sets them on WeChat 4's hover preview).
+    if ((exStyle & WS_EX_APPWINDOW) != 0 || ((style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0 && (exStyle & WS_EX_TOOLWINDOW) == 0))
         return false;
     const LONG w = rect.right - rect.left;
     const LONG h = rect.bottom - rect.top;

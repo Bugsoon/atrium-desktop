@@ -147,6 +147,7 @@ struct Settings {
     std::wstring widgetMaterial = L"glass";
     // Windows' own shell (shell/system_chrome.h): put back when turned off or on exit.
     bool hideTaskbar = true;         // the system taskbar is hidden while Atrium runs (a new installation's default)
+    bool hideTaskbarKeepWindow = false; // hidden by an empty window region, the window kept visible (floating tools, #153)
     bool genieMinimize = false;      // windows minimize into their bar icon with the genie effect
     std::wstring genieSpeed = L"normal"; // fastest | fast | normal | slow
     bool windowPeek = true;          // resting on a window's picture in the bar's preview shows that window, the others veiled

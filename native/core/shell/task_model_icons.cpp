@@ -8,12 +8,10 @@
 #include "log.h"
 
 #include <windows.h>
-#include <shlobj.h>
-#include <shobjidl.h>
-
-#include <winrt/base.h>
+#include <objbase.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +29,8 @@ namespace atrium::detail {
 namespace {
 
 constexpr ULONGLONG kRetryFailedIconMs = 10000;
+// A --app=<url> window shows the browser's icon until its page has set its own: looked at again a few times.
+constexpr ULONGLONG kWebIconRecheckMs[] = {1500, 4000, 10000, 30000};
 constexpr size_t kMaxIconCacheBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxIconCacheEntries = 512;
 
@@ -53,6 +53,7 @@ struct Job {
     std::wstring sig, aumid, pinPath, exePath, relaunchIcon, relaunchName;
     bool webApp = false;
     std::vector<HWND> hwnds;
+    size_t recheck = 0; // web window icon looks so far
 };
 
 struct IconEntry {
@@ -74,42 +75,17 @@ struct IconKeyHash {
     size_t operator()(const IconKey& k) const { return std::hash<std::wstring>()(k.key) * 31 + static_cast<size_t>(k.size); }
 };
 
-bool HasExtension(const std::wstring& path, const wchar_t* ext)
+bool IsExePath(const std::wstring& path) { return path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".exe") == 0; }
+
+bool TryLoadPinOrCatalogIcon(const std::wstring& targetPath, int sizePx, IconImage& out)
 {
-    const size_t extLen = wcslen(ext);
-    return path.size() > extLen && _wcsicmp(path.c_str() + path.size() - extLen, ext) == 0;
-}
-
-bool IsExePath(const std::wstring& path) { return HasExtension(path, L".exe"); }
-
-bool IsDllPath(const std::wstring& path) { return HasExtension(path, L".dll"); }
-
-// Rejects an .exe (or a .lnk to an iconless .exe without a custom icon location) so
-// IShellItemImageFactory does not return the generic blank-page shell icon before better sources run.
-bool PinPathHasUsableIcon(const std::wstring& pinPath)
-{
-    if (pinPath.empty())
+    if (targetPath.empty())
         return false;
-    if (IsExePath(pinPath))
-        return HasEmbeddedExeIcon(pinPath);
-    if (IsLink(pinPath)) {
-        winrt::com_ptr<IShellLinkW> link;
-        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(link.put())))) {
-            if (auto file = link.try_as<IPersistFile>(); file && SUCCEEDED(file->Load(pinPath.c_str(), STGM_READ))) {
-                wchar_t iconPath[MAX_PATH * 2]{};
-                int index = 0;
-                if (SUCCEEDED(link->GetIconLocation(iconPath, ARRAYSIZE(iconPath), &index)) && *iconPath) {
-                    if (IsExePath(iconPath) || IsDllPath(iconPath))
-                        return HasEmbeddedExeIcon(iconPath);
-                    return true;
-                }
-            }
-        }
-        const std::wstring target = AppExecutable(pinPath);
-        if (IsExePath(target))
-            return HasEmbeddedExeIcon(target);
+    if (IsLink(targetPath)) {
+        const ShellLinkInfo linkInfo = ReadShellLinkInfo(targetPath);
+        return HasUsablePinLinkIcon(linkInfo) && LoadShellLinkImage(targetPath, linkInfo, sizePx, out);
     }
-    return true;
+    return PinPathHasUsableIcon(targetPath) && LoadShellImage(targetPath, sizePx, out);
 }
 
 bool TryWindowIcons(const std::vector<HWND>& hwnds, int size, IconImage& out)
@@ -124,45 +100,59 @@ bool TryWindowIcons(const std::vector<HWND>& hwnds, int size, IconImage& out)
     return false;
 }
 
+// The window's own icon when it is not the exe's (a web app's page icon, a launcher's app).
+bool TryWindowDiffIcon(const Job& job, const IconImage& exeImg, IconImage& out)
+{
+    IconImage rawWin;
+    const int minSide = job.webApp ? 16 : 24;
+    if (job.hwnds.empty() || !TaskWindowDirectIcon(job.hwnds[0], job.size, rawWin) || rawWin.width < minSide || rawWin.height < minSide)
+        return false;
+    IconImage winImg = ApplySquircleMaskIfFullBleed(FitToSquare(rawWin, job.size));
+    if (!ImagesVisuallyDifferent(winImg, exeImg))
+        return false;
+    out = std::move(winImg);
+    return true;
+}
+
 bool TryExeOrWindowDiffIcon(const Job& job, IconImage& out)
 {
     IconImage exeImg;
     if (!LoadShellImage(job.exePath, job.size, exeImg))
         return false;
-    if (!job.hwnds.empty() && (job.pinPath.empty() || job.webApp)) {
-        IconImage rawWin;
-        const int minSide = job.webApp ? 16 : 24;
-        if (TaskWindowDirectIcon(job.hwnds[0], job.size, rawWin) && rawWin.width >= minSide && rawWin.height >= minSide) {
-            IconImage winImg = ApplySquircleMaskIfFullBleed(FitToSquare(rawWin, job.size));
-            if (ImagesVisuallyDifferent(winImg, exeImg)) {
-                out = std::move(winImg);
-                return true;
-            }
-        }
-    }
+    if ((job.pinPath.empty() || job.webApp) && TryWindowDiffIcon(job, exeImg, out))
+        return true;
     out = std::move(exeImg);
     return true;
 }
 
-bool LoadIconForJob(const Job& job, IconImage& img)
+// hostOnly: a --app=<url> window that got the browser's icon, its page's not set yet.
+bool LoadIconForJob(const Job& job, IconImage& img, bool& hostOnly)
 {
+    hostOnly = false;
     if (LoadAtriumIcon(job.exePath, job.size, img))
         return true;
-    if (!job.relaunchIcon.empty()) {
+    const bool siteWindow = job.webApp && !job.hwnds.empty() && IsHostRelaunchIcon(job.relaunchIcon);
+    if (siteWindow) {
+        IconImage exeImg;
+        if (LoadShellImage(job.exePath, job.size, exeImg) && TryWindowDiffIcon(job, exeImg, img))
+            return true;
+        hostOnly = true;
+    }
+    if (!job.relaunchIcon.empty() && !siteWindow) {
         std::wstring iconPath;
         int iconIndex = 0;
         if (ParseIconResource(job.relaunchIcon, iconPath, iconIndex) && LoadIconResourceImage(iconPath, iconIndex, job.size, img))
             return true;
     }
     // Shortcuts (.lnk) and non-exe pin targets may carry custom icons; bare .exe pins wait for AUMID first.
-    if (!job.pinPath.empty() && !IsExePath(job.pinPath) && PinPathHasUsableIcon(job.pinPath) && LoadShellImage(job.pinPath, job.size, img))
+    if (!job.pinPath.empty() && !IsExePath(job.pinPath) && TryLoadPinOrCatalogIcon(job.pinPath, job.size, img))
         return true;
     const std::wstring effectiveAumid = !job.aumid.empty() ? job.aumid : PackagedAumidForExe(job.exePath);
     if (!effectiveAumid.empty() && LoadShellImage(AppsFolderPath(effectiveAumid), job.size, img))
         return true;
     if (job.webApp && !effectiveAumid.empty()) {
         const std::wstring webCatalogTarget = AppCatalog::IconTargetFor(effectiveAumid, L"", L"");
-        if (!webCatalogTarget.empty() && PinPathHasUsableIcon(webCatalogTarget) && LoadShellImage(webCatalogTarget, job.size, img))
+        if (TryLoadPinOrCatalogIcon(webCatalogTarget, job.size, img))
             return true;
     }
     const bool exeIcon = HasEmbeddedExeIcon(job.exePath);
@@ -173,7 +163,7 @@ bool LoadIconForJob(const Job& job, IconImage& img)
     if (TryWindowIcons(job.hwnds, job.size, img))
         return true;
     const std::wstring catalogTarget = AppCatalog::IconTargetFor(effectiveAumid, job.exePath, job.pinPath);
-    if (!catalogTarget.empty() && PinPathHasUsableIcon(catalogTarget) && LoadShellImage(catalogTarget, job.size, img))
+    if (TryLoadPinOrCatalogIcon(catalogTarget, job.size, img))
         return true;
     if (!exeIcon && !job.exePath.empty() && !AppCatalog::HasPendingInitialRefresh())
         return LoadShellImage(job.exePath, job.size, img);
@@ -291,6 +281,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;
+    std::vector<std::pair<ULONGLONG, Job>> later_; // (due, job): web window icons looked at again
     std::unordered_map<IconKey, IconEntry, IconKeyHash> icons_;
     std::unordered_set<std::wstring> liveIconKeys_;
     std::unordered_map<std::wstring, int> latestIconSize_;
@@ -331,9 +322,26 @@ private:
             Job job;
             {
                 std::unique_lock g(mutex_);
-                cv_.wait(g, [&] { return stop_ || !jobs_.empty(); });
-                if (stop_)
-                    return;
+                for (;;) {
+                    if (stop_)
+                        return;
+                    const ULONGLONG now = GetTickCount64();
+                    ULONGLONG next = 0;
+                    std::erase_if(later_, [&](auto& due) {
+                        if (due.first > now) {
+                            next = next ? std::min(next, due.first) : due.first;
+                            return false;
+                        }
+                        jobs_.push_back(std::move(due.second));
+                        return true;
+                    });
+                    if (!jobs_.empty())
+                        break;
+                    if (next)
+                        cv_.wait_for(g, std::chrono::milliseconds(next - now));
+                    else
+                        cv_.wait(g);
+                }
                 job = std::move(jobs_.front());
                 jobs_.pop_front();
                 if (!liveIconKeys_.contains(job.key)) {
@@ -376,7 +384,8 @@ private:
         IconImage img;
         LARGE_INTEGER t0{}, t1{}, f{};
         QueryPerformanceCounter(&t0);
-        const bool ok = LoadIconForJob(job, img);
+        bool hostOnly = false;
+        const bool ok = LoadIconForJob(job, img, hostOnly);
         QueryPerformanceCounter(&t1);
         QueryPerformanceFrequency(&f);
         if (!ok)
@@ -405,6 +414,11 @@ private:
             }
             if (changed)
                 readyIcons_.push_back(job.key);
+            if (hostOnly && job.recheck < std::size(kWebIconRecheckMs)) {
+                Job again = job;
+                ++again.recheck;
+                later_.emplace_back(GetTickCount64() + kWebIconRecheckMs[job.recheck], std::move(again));
+            }
             PruneIcons();
         }
         if (changed)

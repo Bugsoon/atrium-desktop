@@ -104,15 +104,6 @@ void RefitMaximized()
         0);
 }
 
-void ShowTaskbars()
-{
-    // Also used by the exception filter: enumerate without allocating.
-    if (HWND w = ShellTaskbar())
-        ShowWindowAsync(w, SW_SHOWNA);
-    for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr;)
-        ShowWindowAsync(w, SW_SHOWNA);
-}
-
 bool TaskbarHoldsExactWorkEdge(HWND w, RECT* workOut = nullptr)
 {
     RECT tb{};
@@ -589,6 +580,12 @@ void SystemChrome::SetTaskbarHidden(bool hidden)
     autoHideOurs_ = state.autoHideOurs;
 }
 
+void SystemChrome::SetTaskbarClear(bool clear)
+{
+    if (g_taskbarVisibility.clear.exchange(clear) != clear && g_taskbarVisibility.ShouldHide())
+        Log(L"chrome: taskbar hidden by %s", clear ? L"an empty region" : L"hiding its window"), ShowTaskbars(), HideTaskbars();
+}
+
 void SystemChrome::SetBannersHidden(bool hidden)
 {
     if (hidden && exiting_)
@@ -682,9 +679,11 @@ void SystemChrome::HideTaskbars()
                std::ranges::none_of(Taskbars(), [](HWND w) { return IsWindowVisible(w) && WindowResponsive(w, 150) && TaskbarHoldsExactWorkEdge(w); });
     });
     for (HWND w : Taskbars())
-        if (g_taskbarVisibility.ShouldHide() && IsWindowVisible(w))
+        if (g_taskbarVisibility.ShouldHide() && g_taskbarVisibility.clear)
+            ClearTaskbar(w);
+        else if (g_taskbarVisibility.ShouldHide() && IsWindowVisible(w))
             ShowWindowAsync(w, SW_HIDE);
-    if (g_taskbarVisibility.ShouldHide())
+    if (g_taskbarVisibility.ShouldHide() && !g_taskbarVisibility.clear)
         WaitTaskbarsVisible(false);
     // A concurrent reveal or exit can restore the taskbar mid-flight; restoration wins.
     if (!g_taskbarVisibility.ShouldHide())
@@ -732,7 +731,8 @@ void SystemChrome::Watch()
 
 void CALLBACK SystemChrome::OnShow(HWINEVENTHOOK, DWORD, HWND w, LONG obj, LONG, DWORD, DWORD)
 {
-    if (obj != OBJID_WINDOW || !g_taskbarVisibility.ShouldHide() || !w || !IsTaskbar(w))
+    // In the clear mode a shown taskbar is as intended while it stays cleared.
+    if (obj != OBJID_WINDOW || !g_taskbarVisibility.ShouldHide() || !w || !IsTaskbar(w) || (g_taskbarVisibility.clear && IsCleared(w)))
         return;
     if (g_chrome) {
         const ULONGLONG now = GetTickCount64();

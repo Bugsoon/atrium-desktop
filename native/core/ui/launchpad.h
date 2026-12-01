@@ -22,6 +22,7 @@
 
 #include <functional>
 #include <map>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 #include <string>
@@ -54,8 +55,10 @@ public:
 
 private:
     static constexpr UINT_PTR kCloseTimer = 0x4C50, kCaretTimer = 0x4C51, kDragTimer = 0x4C53;
+    static constexpr UINT kOutsideClickMsg = WM_APP + 0x4C; // a button pressed anywhere (KeyboardHook's mouse watcher)
     static constexpr const wchar_t* kAllCategoryId = L"#all";
-    static constexpr int kSearch = -1, kCatAdd = -500, kCatBase = -501, kCatEditBox = -600, kFolderTitle = -900, kGlass = -1000;
+    static constexpr int kSearch = -1, kCatAdd = -500, kCatBase = -501, kCatEditBox = -600, kAddApps = -700, kPickCancel = -701, kPickDone = -702;
+    static constexpr int kFolderTitle = -900, kGlass = -1000;
     static constexpr int kEdgeLeftAnim = -20001, kEdgeRightAnim = -20002;
     static constexpr float kDragEdgeMargin = 40.f;
     static constexpr UINT kDragEdgeMs = 450;
@@ -142,13 +145,24 @@ private:
     void MoveCategory(int index, int delta);
     void DeleteCategory(int index);
     void ResetDefaultCategories();
-    void AddAppToCategory(const std::wstring& catId, const std::wstring& appId);
-    void RemoveAppFromCategory(const std::wstring& catId, const std::wstring& appId);
+    // apply: save the layout and show the change (false while a batch is applied, saved once after).
+    void AddAppToCategory(const std::wstring& catId, const std::wstring& appId, bool apply = true);
+    void RemoveAppFromCategory(const std::wstring& catId, const std::wstring& appId, bool apply = true);
     bool ScrollCategories(int delta);
+    // Adding apps to a category, as a phone's multi-select: All is shown, a press ticks an app (its folders
+    // open as usual), Done makes the ticked apps the category's own; Cancel or Esc leaves it as it was.
+    bool Picking() const { return !pickCategory_.empty(); }
+    bool ShowsAddTile() const; // the "Add apps" tile after a category's apps
+    void StartPicking();
+    void FinishPicking(bool commit);
+    void TogglePicked(const std::wstring& appId);
+    void PaintAddAppsTile(Canvas& c, const Theme& t, D2D1_RECT_F cell);
+    void PaintPickHeader(Canvas& c, const Theme& t);
+    void PaintPickMark(Canvas& c, const Theme& t, const CatalogApp& app, int index, D2D1_RECT_F icon);
     int EditCategoryHitId() const;
 
     // Arranging & custom folders (launchpad_drag.cpp).
-    bool Arranging() const { return query_.empty() && (openFolder_.empty() || IsCustomFolder(openFolder_)); }
+    bool Arranging() const { return !Picking() && query_.empty() && (openFolder_.empty() || IsCustomFolder(openFolder_)); }
     std::vector<int> DragOrder() const;
     void Lift();
     void MoveLifted(POINT pt);
@@ -174,6 +188,7 @@ private:
     void PlaceIme();
 
     void Finish();          // the closing has played: the window goes, the focus goes back
+    void OutsideMouseDown(POINT screen); // as the start menu: a press outside the sheet closes it
     void Filter();          // shown_ from apps_ and query_
     int Pages() const;
     const std::vector<CatalogApp>& Shown() const
@@ -195,6 +210,9 @@ private:
     std::map<std::wstring, std::wstring> customFolderNames_;
     std::unordered_map<std::wstring, std::wstring> appStartFolder_;
     std::wstring activeCategory_ = kAllCategoryId;
+    std::wstring pickCategory_;                         // Picking(): the category apps are added to
+    std::set<std::wstring> picked_, pickedBefore_;      // ticked now, and the category's apps when it began
+    std::vector<std::wstring> pickOrder_;               // ticked apps in the order they were ticked
     std::wstring openFolder_;
     InlineEdit inlineEdit_ = InlineEdit::None;
     std::wstring editCatId_;
@@ -230,6 +248,7 @@ private:
     float lastDragX_ = 0;
     int wheel_ = 0;          // wheel notches not yet turned into a page
     bool tracking_ = false;
+    int mouseWatcherToken_ = 0;
     bool menuOpen_ = false; // an app's menu is up: the focus going to it does not close Launchpad
     bool stale_ = false;    // the catalog changed while an app was lifted
     HWND previous_ = nullptr;

@@ -4,8 +4,10 @@
 #include "log.h"
 #include "shell/shell_icon.h"
 #include "shell/shell_taskbar.h"
+#include "shell/task_model.h"
 #include "shell/tray_image.h"
 #include "shell/tray_match.h"
+#include "win32_path.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
@@ -25,23 +27,16 @@ namespace atrium {
 namespace {
 
 constexpr int kIconPx = 64;
+constexpr size_t kMaxHostNames = 128;
+constexpr size_t kMaxHostNamesAttempted = 512;
 using InkCache = std::map<uint64_t, std::pair<std::shared_ptr<const IconImage>, bool>>;
 using HostNameMap = std::map<std::wstring, std::pair<std::wstring, std::wstring>>;
-
-std::wstring Lower(std::wstring s)
-{
-    if (!s.empty())
-        LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, s.c_str(), int(s.size()), s.data(), int(s.size()), nullptr, nullptr, 0);
-    return s;
-}
 
 std::wstring VersionString(const std::wstring& path, const wchar_t* field)
 {
     DWORD handle = 0, size = GetFileVersionInfoSizeW(path.c_str(), &handle);
-    if (!size)
-        return {};
     std::vector<BYTE> data(size);
-    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data()))
+    if (!size || !GetFileVersionInfoW(path.c_str(), 0, size, data.data()))
         return {};
     WORD* lang = nullptr;
     UINT len = 0;
@@ -93,48 +88,6 @@ bool DecodePng(const std::vector<BYTE>& bytes, IconImage& out)
     return false;
 }
 
-int GlyphTone(const IconImage& img)
-{
-    size_t opaque = 0, light = 0, dark = 0;
-    const auto& data = img.Bytes();
-    for (size_t i = 0; i + 3 < data.size(); i += 4) {
-        const int a = data[i + 3];
-        if (a < 64)
-            continue;
-        ++opaque;
-        const int b = data[i] * 255 / a, g = data[i + 1] * 255 / a, r = data[i + 2] * 255 / a;
-        const int chroma = std::max({r, g, b}) - std::min({r, g, b}), lum = (54 * r + 183 * g + 19 * b) >> 8;
-        if (chroma < 40 && lum > 200)
-            ++light;
-        else if (chroma < 40 && lum < 60)
-            ++dark;
-    }
-    if (opaque < 8 || opaque * 4 > data.size() / 4 * 3)
-        return 0;
-    return light * 10 >= opaque * 6 ? 1 : dark * 10 >= opaque * 6 ? -1 : 0;
-}
-
-IconImage InkedGlyph(const IconImage& img, int tone)
-{
-    std::vector<uint8_t> px = img.Bytes();
-    const int ink[3] = {tone > 0 ? 0x17 : 255, tone > 0 ? 0x13 : 255, tone > 0 ? 0x11 : 255};
-    const int strength = tone > 0 ? 235 : 245;
-    for (size_t i = 0; i + 3 < px.size(); i += 4) {
-        const int a = px[i + 3];
-        if (!a)
-            continue;
-        const int b = px[i] * 255 / a, g = px[i + 1] * 255 / a, r = px[i + 2] * 255 / a;
-        const int chroma = std::max({r, g, b}) - std::min({r, g, b}), lum = (54 * r + 183 * g + 19 * b) >> 8;
-        if (chroma >= 48 || (tone > 0 ? lum < 128 : lum >= 128))
-            continue;
-        const int na = a * strength / 255;
-        for (int k = 0; k < 3; ++k)
-            px[i + size_t(k)] = uint8_t(ink[k] * na / 255);
-        px[i + 3] = uint8_t(na);
-    }
-    return IconImage::FromBgra(img.width, img.height, std::move(px));
-}
-
 std::vector<tray_detail::Record> ReadRecords(bool& ordered)
 {
     std::vector<tray_detail::Record> out;
@@ -167,7 +120,7 @@ std::vector<tray_detail::Record> ReadRecords(bool& ordered)
         tray_detail::Record r;
         r.id = name;
         if (readStr(name, L"ExecutablePath", buf, sizeof(buf)))
-            r.exe = Lower(AppExecutable(ResolveKnownFolder(buf)));
+            r.exe = FoldCase(ResolveKnownFolder(buf)), r.packageFamily = ExtractPackageFamilyName(r.exe);
         if (readStr(name, L"InitialTooltip", buf, sizeof(buf)))
             r.tip = tray::RepairMojibakeTip(buf);
         if (RegGetValueW(root, name, L"IconSnapshot", RRF_RT_REG_BINARY, nullptr, nullptr, &size) == ERROR_SUCCESS && size && size < (1u << 20)) {
@@ -194,29 +147,32 @@ std::vector<tray_detail::Record> ReadRecords(bool& ordered)
 struct Program {
     std::vector<std::wstring> titles;
     std::vector<HWND> windows;
+    std::wstring packageFamily;
 };
 
 std::map<std::wstring, Program> RunningPrograms()
 {
     std::map<DWORD, std::wstring> paths;
+    std::map<std::wstring, Program> out;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     PROCESSENTRY32W pe{sizeof(pe)};
     if (snap != INVALID_HANDLE_VALUE) {
         for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-            paths[pe.th32ProcessID] = L"|" + Lower(pe.szExeFile);
+            std::wstring procPath = L"|" + FoldCase(pe.szExeFile), procFamily;
             if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
-                wchar_t buf[MAX_PATH * 2];
-                DWORD len = DWORD(std::size(buf));
-                if (QueryFullProcessImageNameW(p, 0, buf, &len))
-                    paths[pe.th32ProcessID] = Lower(buf);
+                if (const std::wstring img = ProcessImagePath(p); !img.empty())
+                    procPath = FoldCase(img), procFamily = ExtractPackageFamilyName(procPath);
+                if (procFamily.empty())
+                    procFamily = ExtractPackageFamilyName(ProcessAumid(p));
                 CloseHandle(p);
             }
+            paths[pe.th32ProcessID] = procPath;
+            Program& prog = out[procPath];
+            if (prog.packageFamily.empty() && !procFamily.empty())
+                prog.packageFamily = std::move(procFamily);
         }
         CloseHandle(snap);
     }
-    std::map<std::wstring, Program> out;
-    for (const auto& [pid, path] : paths)
-        out[path];
     struct Ctx {
         std::map<DWORD, std::wstring>* paths;
         std::map<std::wstring, Program>* out;
@@ -278,7 +234,7 @@ const Program* ProbeLiveIcon(const tray_detail::Record& record, const std::map<s
         return nullptr;
     if (HasIcon(primary.windows, record.uid, bounds, identity, probe, claimed))
         return &primary;
-    const auto elevated = running.find(L"|" + Lower(PathFindFileNameW(record.exe.c_str())));
+    const auto elevated = running.find(L"|" + FoldCase(PathFindFileNameW(record.exe.c_str())));
     const bool present = elevated != running.end() && (GetFileAttributesW(record.exe.c_str()) != INVALID_FILE_ATTRIBUTES ||
                                                        (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND));
     return present && HasIcon(elevated->second.windows, record.uid, bounds, identity, probe, claimed) ? &elevated->second : nullptr;
@@ -290,18 +246,15 @@ std::wstring GuidString(const GUID& guid)
     return guid != GUID_NULL && StringFromGUID2(guid, buf, 40) ? buf : std::wstring{};
 }
 
-std::pair<std::wstring, std::wstring> ExeVersionNames(const std::wstring& path, HostNameMap& cache, HostNameMap* added = nullptr)
+std::pair<std::wstring, std::wstring> ExeVersionNames(const std::wstring& path, HostNameMap& cache)
 {
     if (path.empty() || tray::IsShellExplorerExe(path))
         return {};
     if (cache.size() > 512)
         cache.clear();
     auto [it, fresh] = cache.try_emplace(path);
-    if (fresh) {
+    if (fresh)
         it->second = {VersionString(path, L"FileDescription"), VersionString(path, L"ProductName")};
-        if (added)
-            added->emplace(path, it->second);
-    }
     return it->second;
 }
 
@@ -328,97 +281,44 @@ void FillRecordNames(const std::wstring& path, const Program& program, const std
     out.insert(out.end(), program.titles.begin(), program.titles.end());
 }
 
-bool HasUnmatchedLive(const std::vector<tray::Record>& rs, const tray::Result& initial, const std::wstring& path)
-{
-    return std::ranges::any_of(rs, [&](const tray::Record& r) {
-        const size_t idx = size_t(&r - rs.data());
-        return r.live && r.exe == path && std::ranges::none_of(initial.items, [&](const tray::Pair& item) { return item.record == idx; });
-    });
-}
-
-void FillDiagnostics(const std::vector<tray::Record>& rs, const tray::Result& result, tray_detail::ReadDiagnostics* d)
-{
-    if (!d)
-        return;
-    *d = {rs.size()};
-    for (size_t r = 0; r < rs.size(); ++r)
-        d->live += rs[r].live, d->aliases += result.aliases[r] != tray::kNone && result.aliases[r] != r, d->shared += result.sharedPlace[r];
-    for (const auto& item : result.items)
-        d->unknown += item.method == tray::Method::Unknown;
-}
-
-std::vector<TrayIcon> InWindowsOrder(std::vector<TrayIcon> list)
-{
-    std::ranges::stable_sort(list, [](const TrayIcon& a, const TrayIcon& b) { return a.order < b.order; });
-    std::map<std::wstring, int> counts;
-    for (size_t i = 0; i < list.size(); ++i)
-        list[i].index = int(i), list[i].exeOrdinal = list[i].exe.empty() ? -1 : counts[list[i].exe]++;
-    return list;
-}
-
-std::pair<std::shared_ptr<const IconImage>, bool> MakeInked(const IconImage& img)
-{
-    const int tone = img.Empty() ? 0 : GlyphTone(img);
-    return {tone ? std::make_shared<const IconImage>(InkedGlyph(img, tone)) : nullptr, tone > 0};
-}
-
-TrayIcon BuildHostedIcon(const HostIcon& h, const tray::HostedEntry& entry, const TrayIcon* displayFb, const TrayIcon* targetFb,
-                         const std::map<std::wstring, size_t>& order, InkCache& ink, InkCache& newInk, ULONGLONG now)
-{
-    static const tray::ShellSession kHostShell{1, 1, 1};
-    TrayIcon t{entry.tip, !h.exe.empty() ? h.exe : (displayFb ? displayFb->exe : std::wstring{}), h.image, h.imageVersion};
-    t.hostKey = h.key, t.pid = h.pid, t.appTooltip = h.version >= 4 && !h.showTip, t.flashing = h.flashUntil > now;
-    t.order = displayFb && displayFb->order != SIZE_MAX ? displayFb->order : order.contains(L"exe:" + t.exe) ? order.at(L"exe:" + t.exe) : SIZE_MAX;
-    for (const auto& k : {L"uid:" + t.exe + L"|" + std::to_wstring(h.uid), h.key})
-        if (auto o = order.find(k); o != order.end())
-            t.order = o->second;
-    if (t.tip.empty())
-        t.tip = displayFb && !displayFb->tip.empty() ? displayFb->tip : entry.fallbackTip;
-    t.recordId = L"host:" + h.key, t.shell = kHostShell, t.matchMethod = L"host";
-    if (targetFb)
-        t.explorerTarget = targetFb->Target();
-    if (!t.image && displayFb && displayFb->image)
-        t.image = displayFb->image, t.imageVersion = displayFb->imageVersion, t.inked = displayFb->inked, t.inkedOnLight = displayFb->inkedOnLight;
-    else if (t.image) {
-        if (auto [it, fresh] = ink.try_emplace(h.imageVersion); fresh) {
-            it->second = MakeInked(*t.image);
-            newInk.try_emplace(h.imageVersion, it->second);
-        }
-        t.inked = ink[h.imageVersion].first, t.inkedOnLight = ink[h.imageVersion].second;
-    }
-    return t;
-}
-
 struct Picture {
     uint64_t version = 0;
     std::wstring exe;
     std::vector<BYTE> snapshot;
     std::shared_ptr<const IconImage> image, inked;
-    bool inkedOnLight = false;
+    bool inkedOnLight = false, allowAppIcon = false;
 };
 
-void ResolveRecordPicture(const tray_detail::Record& r, const std::wstring& recordId, Picture& pic, uint64_t& nextImageVersion)
+bool ResolveRecordAppIcon(const tray_detail::Record& r, const std::wstring& recordId, IconImage& img)
 {
-    if (pic.image && pic.exe == r.exe && pic.snapshot == r.png)
+    if (tray::IsShellExplorerExe(r.exe)) {
+        const auto known = tray::KnownShellTray(recordId.empty() ? GuidString(r.guid) : recordId);
+        return known && known->iconDll && LoadShellImage(known->iconDll, kIconPx, img);
+    }
+    if (LoadAtriumIcon(r.exe, kIconPx, img))
+        return true;
+    if (!r.packageFamily.empty() || detail::IsPackagedPath(r.exe))
+        if (const std::wstring aumid = detail::PackagedAumidForExe(r.exe); !aumid.empty() && LoadShellImage(detail::AppsFolderPath(aumid), kIconPx, img))
+            return true;
+    return LoadShellImage(r.exe, kIconPx, img);
+}
+
+void ResolveRecordPicture(const tray_detail::Record& r, const std::wstring& recordId, Picture& pic, uint64_t& nextImageVersion, bool allowAppIconResolve)
+{
+    if (pic.version && pic.exe == r.exe && pic.snapshot == r.png && pic.allowAppIcon == allowAppIconResolve)
         return;
     IconImage img;
-    const auto art = tray::LoadArtwork([&] { return !r.png.empty() && DecodePng(r.png, img); },
-                                       [&] {
-                                           if (tray::IsShellExplorerExe(r.exe)) {
-                                               const auto known = tray::KnownShellTray(recordId.empty() ? GuidString(r.guid) : recordId);
-                                               return known && known->iconDll && LoadShellImage(known->iconDll, kIconPx, img);
-                                           }
-                                           return LoadAtriumIcon(r.exe, kIconPx, img) || LoadShellImage(r.exe, kIconPx, img);
-                                       });
+    const auto art = tray_detail::ResolveRecordArtworkForPrivilege(
+        allowAppIconResolve, [&] { return !r.png.empty() && DecodePng(r.png, img); }, [&] { return ResolveRecordAppIcon(r, recordId, img); });
     if (art == tray::Artwork::Missing)
         img = {};
-    pic.version = ++nextImageVersion, pic.exe = r.exe, pic.snapshot = r.png;
+    pic.version = ++nextImageVersion, pic.exe = r.exe, pic.snapshot = r.png, pic.allowAppIcon = allowAppIconResolve;
     Log(L"tray: artwork identity=%s source=%s version=%llu bytes=%zu", recordId.c_str(),
         art == tray::Artwork::Snapshot    ? L"snapshot" :
         art == tray::Artwork::Application ? L"application" :
                                             L"missing",
         pic.version, r.png.size());
-    std::tie(pic.inked, pic.inkedOnLight) = MakeInked(img);
+    std::tie(pic.inked, pic.inkedOnLight) = tray_detail::MakeInked(img);
     if (pic.inked)
         Log(L"tray: %s draws a %s glyph: it follows the ink", PathFindFileNameW(r.exe.c_str()), pic.inkedOnLight ? L"white" : L"black");
     pic.image = img.Empty() ? nullptr : std::make_shared<const IconImage>(std::move(img));
@@ -440,15 +340,6 @@ std::map<std::wstring, size_t> BuildWindowsOrder(const std::vector<tray_detail::
     return out;
 }
 
-bool SameTrayIcon(const TrayIcon& a, const TrayIcon& b)
-{
-    return a.tip == b.tip && a.exe == b.exe && a.image == b.image && a.imageVersion == b.imageVersion && a.inked == b.inked &&
-           a.inkedOnLight == b.inkedOnLight && a.promoted == b.promoted && a.index == b.index && a.runtimeId == b.runtimeId && a.shell == b.shell &&
-           a.matchMethod == b.matchMethod && a.fromRecord == b.fromRecord && a.recordId == b.recordId && a.hostKey == b.hostKey && a.pid == b.pid &&
-           a.appTooltip == b.appTooltip && a.flashing == b.flashing && a.order == b.order && a.exeOrdinal == b.exeOrdinal &&
-           a.explorerTarget == b.explorerTarget;
-}
-
 void LogTrayRefresh(bool changed, size_t iconCount, int recognised, bool ordered, const std::vector<tray_detail::Found>& buttons,
                     const std::vector<tray_detail::Record>& records, const std::vector<int>& match, ULONGLONG elapsedMs, ULONGLONG readMs, bool available)
 {
@@ -456,35 +347,30 @@ void LogTrayRefresh(bool changed, size_t iconCount, int recognised, bool ordered
     if (changed) {
         Log(L"tray: %zu icons (%d recognised %s%s) in %llu ms%s", iconCount, recognised, ordered ? L"in Windows' order" : L"by name",
             classic ? L", classic tray" : L"", elapsedMs, available ? L"" : L", the shell's tray was not found");
-        for (size_t b = 0; b < buttons.size(); ++b) {
-            const wchar_t* exe = match[b] >= 0 ? records[size_t(match[b])].exe.c_str() : L"-";
+        for (size_t b = 0; b < buttons.size(); ++b)
             Log(L"tray: item=%zu source=%s match=%s promoted=%d index=%d identity=%s tip='%s' exe='%s'", b, buttons[b].element ? L"uia" : L"record",
                 tray::MethodName(buttons[b].method), buttons[b].promoted, buttons[b].index, buttons[b].recordId.c_str(), tray::Title(buttons[b].tip).c_str(),
-                exe);
-        }
+                match[b] >= 0 ? records[size_t(match[b])].exe.c_str() : L"-");
     } else if (elapsedMs > 500)
         Log(L"tray: slow unchanged refresh totalMs=%llu uiaMs=%llu", elapsedMs, readMs);
 }
 
-void InsertCapped(auto& dst, const auto& src)
-{
-    if (src.empty())
-        return;
-    if (dst.size() > 256)
-        dst.clear();
-    dst.insert(src.begin(), src.end());
-}
-
 std::vector<TrayIcon> MergeSnapshotIcons(const std::vector<TrayIcon>& explorer, std::vector<HostIcon>& hosted, const std::map<std::wstring, size_t>& order,
-                                         HostNameMap& names, HostNameMap& newNames, InkCache& ink, InkCache& newInk)
+                                         const HostNameMap& names, std::vector<std::wstring>& missingMetaExes, InkCache& ink, InkCache& newInk)
 {
     std::erase_if(hosted, [](const HostIcon& h) { return h.hidden; });
     std::vector<tray::HostedEntry> hostEntries;
     hostEntries.reserve(hosted.size());
     for (const auto& h : hosted) {
-        auto [desc, prod] = ExeVersionNames(h.exe, names, &newNames);
-        if (desc.empty() && !h.exe.empty() && !tray::IsShellExplorerExe(h.exe))
-            desc = prod.empty() ? PathFindFileNameW(h.exe.c_str()) : prod;
+        std::wstring desc, prod;
+        if (!h.exe.empty() && !tray::IsShellExplorerExe(h.exe)) {
+            if (auto it = names.find(h.exe); it != names.end())
+                desc = it->second.first, prod = it->second.second;
+            else if (std::ranges::find(missingMetaExes, h.exe) == missingMetaExes.end())
+                missingMetaExes.push_back(h.exe);
+            if (desc.empty())
+                desc = prod.empty() ? PathFindFileNameW(h.exe.c_str()) : prod;
+        }
         hostEntries.push_back({h.key, h.exe, tray::RepairMojibakeTip(h.tip), std::move(desc), std::move(prod), h.uid, h.uid != 0 || h.key.starts_with(L"hwnd:"),
                                uint32_t(h.pid)});
     }
@@ -499,11 +385,11 @@ std::vector<TrayIcon> MergeSnapshotIcons(const std::vector<TrayIcon>& explorer, 
     for (size_t i = 0; i < hosted.size(); ++i) {
         const TrayIcon* displayFb = merged.hostedFallback[i] != tray::kNone ? &explorer[merged.hostedFallback[i]] : nullptr;
         const TrayIcon* targetFb = merged.hostedTarget[i] != tray::kNone ? &explorer[merged.hostedTarget[i]] : nullptr;
-        next.push_back(BuildHostedIcon(hosted[i], hostEntries[i], displayFb, targetFb, order, ink, newInk, now));
+        next.push_back(tray_detail::BuildHostedIcon(hosted[i], hostEntries[i], displayFb, targetFb, order, ink, newInk, now));
     }
     for (size_t ei : merged.extraExplorer)
         next.push_back(explorer[ei]);
-    return InWindowsOrder(std::move(next));
+    return tray_detail::InWindowsOrder(std::move(next));
 }
 
 } // namespace
@@ -518,7 +404,7 @@ std::vector<int> MatchButtons(std::vector<Found>& buttons, std::vector<Record>& 
     std::map<std::wstring, std::vector<std::wstring>> labels;
     for (const auto& app : apps)
         if (!app.path.empty() && !app.name.empty())
-            labels[Lower(AppExecutable(app.path))].push_back(app.name);
+            labels[FoldCase(AppExecutable(app.path))].push_back(app.name);
     static HostNameMap version;
     auto rect = [](const RECT& r) { return tray::Rect{r.left, r.top, r.right, r.bottom}; };
     std::vector<tray::Button> bs;
@@ -528,12 +414,14 @@ std::vector<int> MatchButtons(std::vector<Found>& buttons, std::vector<Record>& 
     std::vector<tray::Record> rs;
     ShellProbe probe;
     std::set<std::pair<HWND, UINT>> claimed;
-    for (const auto& r : records) {
+    for (auto& r : records) {
         tray::Record value{r.id, r.exe, r.tip, {}, false, r.promoted, r.order};
         RECT bounds{};
         const Program* matched = ProbeLiveIcon(r, running, bounds, value.identity, probe, claimed);
         value.live = matched != nullptr, value.bounds = rect(bounds);
         if (matched) {
+            if (r.packageFamily.empty() && !matched->packageFamily.empty())
+                r.packageFamily = matched->packageFamily;
             const std::wstring guid = GuidString(r.guid);
             FillRecordNames(r.exe, *matched, r.tip, guid.empty() ? r.id : guid, labels, version, value.names, value.firstTitle);
         }
@@ -544,14 +432,14 @@ std::vector<int> MatchButtons(std::vector<Found>& buttons, std::vector<Record>& 
     const bool needPrograms = std::ranges::any_of(initial.items, [](const auto& item) { return item.button != tray::kNone && item.record == tray::kNone; });
     for (const auto& [path, program] : running) {
         if (!needPrograms || path.empty() || path[0] == L'|' || tray::IsShellExplorerExe(path) || program.windows.empty() ||
-            HasUnmatchedLive(rs, initial, path))
+            tray_detail::HasUnmatchedLive(rs, initial, path))
             continue;
         tray::Program value{path};
         FillRecordNames(path, program, {}, {}, labels, version, value.names, value.firstTitle);
         ps.push_back(std::move(value));
     }
     const auto result = tray::Match(bs, rs, ps);
-    FillDiagnostics(rs, result, diagnostics);
+    tray_detail::FillDiagnostics(rs, result, diagnostics);
     std::vector<int> match;
     for (const auto& item : result.items) {
         if (item.button == tray::kNone) {
@@ -566,12 +454,17 @@ std::vector<int> MatchButtons(std::vector<Found>& buttons, std::vector<Record>& 
         if (item.record != tray::kNone) {
             if (f.tip.empty())
                 f.tip = tray::FallbackRecordTip(rs[item.record]);
-            f.recordId = rs[item.record].identity;
-            match.push_back(int(item.record));
+            f.recordId = rs[item.record].identity, match.push_back(int(item.record));
         } else if (item.program != tray::kNone) {
-            records.push_back({L"run:" + ps[item.program].exe, ps[item.program].exe}), match.push_back(int(records.size() - 1));
-        } else
+            Record runRec{L"run:" + ps[item.program].exe, ps[item.program].exe};
+            if (auto it = running.find(runRec.exe); it != running.end())
+                runRec.packageFamily = it->second.packageFamily;
+            if (runRec.packageFamily.empty())
+                runRec.packageFamily = ExtractPackageFamilyName(runRec.exe);
+            records.push_back(std::move(runRec)), match.push_back(int(records.size() - 1));
+        } else {
             match.push_back(-1);
+        }
     }
     return match;
 }
@@ -620,9 +513,8 @@ void TrayModel::SetHosting(bool on)
     } else {
         if (on == (host_ != nullptr))
             return;
-        auto onYield = [this] { RebuildSnapshot(true), Refresh(); };
-        auto onIcons = [this] { RebuildSnapshot(false); };
-        host = on ? std::make_unique<TrayHost>(notify_, msg_, 3000, 0, onYield, onIcons) : nullptr;
+        host =
+            on ? std::make_unique<TrayHost>(notify_, msg_, 3000, 0, [this] { RebuildSnapshot(true), Refresh(); }, [this] { RebuildSnapshot(false); }) : nullptr;
         if (host && !host->Running())
             host.reset();
     }
@@ -633,13 +525,58 @@ void TrayModel::SetHosting(bool on)
     host.reset(), RebuildSnapshot(true), Refresh();
 }
 
+void TrayModel::EnqueueMetaJobLocked(std::vector<std::wstring> exes)
+{
+    if (stop_ || exes.empty())
+        return;
+    if (auto existing = std::ranges::find_if(jobs_, [](const Job& j) { return j.resolveMeta; }); existing != jobs_.end()) {
+        for (auto& exe : exes)
+            if (existing->metaExes.size() < kMaxHostNames && std::ranges::find(existing->metaExes, exe) == existing->metaExes.end())
+                existing->metaExes.push_back(std::move(exe));
+    } else {
+        Job job;
+        job.resolveMeta = true, job.metaExes = std::move(exes);
+        jobs_.push_back(std::move(job));
+    }
+    cv_.notify_all();
+}
+
+void TrayModel::RunMetaJob(const std::vector<std::wstring>& exes)
+{
+    std::vector<std::pair<std::wstring, std::pair<std::wstring, std::wstring>>> resolved;
+    resolved.reserve(exes.size());
+    for (const std::wstring& exe : exes) {
+        if (stopEvent_ && WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0)
+            return;
+        resolved.emplace_back(exe, std::pair{VersionString(exe, L"FileDescription"), VersionString(exe, L"ProductName")});
+    }
+    if (resolved.empty())
+        return;
+    {
+        std::lock_guard g(mutex_);
+        for (auto& [exe, meta] : resolved) {
+            if (hostNamesAttempted_.insert(exe).second) {
+                hostNamesAttemptedOrder_.push_back(exe);
+                if (hostNamesAttemptedOrder_.size() > kMaxHostNamesAttempted)
+                    hostNamesAttempted_.erase(hostNamesAttemptedOrder_.front()), hostNamesAttemptedOrder_.pop_front();
+            }
+            hostNames_[exe] = std::move(meta), hostNameTouch_[exe] = ++hostNameGen_;
+        }
+        while (hostNames_.size() > kMaxHostNames) {
+            auto oldest = std::ranges::min_element(hostNames_, [&](const auto& a, const auto& b) { return hostNameTouch_[a.first] < hostNameTouch_[b.first]; });
+            hostNameTouch_.erase(oldest->first), hostNames_.erase(oldest);
+        }
+    }
+    RebuildSnapshot(false);
+}
+
 void TrayModel::RebuildSnapshot(bool forceNotify)
 {
     std::lock_guard buildGuard(snapshotBuildMutex_);
     std::vector<HostIcon> hosted;
     std::vector<TrayIcon> explorer;
     std::map<std::wstring, size_t> order;
-    HostNameMap names, newNames;
+    HostNameMap names;
     InkCache ink, newInk;
     const TrayHost* hostPtr = nullptr;
     DesktopAgentClient* agent = desktopAgent_.load();
@@ -653,22 +590,30 @@ void TrayModel::RebuildSnapshot(bool forceNotify)
     {
         std::lock_guard g(mutex_);
         explorer = icons_;
-        if (!agent) {
-            hostedActive = host_ && !host_->Yielded();
-            if (hostedActive)
-                hostPtr = host_.get(), hosted = host_->Icons();
+        if (!agent && host_ && !host_->Yielded()) {
+            hostedActive = true;
+            hostPtr = host_.get(), hosted = host_->Icons();
         }
         if (hostedActive)
             order = windowsOrder_, names = hostNames_, ink = hostInk_;
     }
-    std::vector<TrayIcon> next = hostedActive ? MergeSnapshotIcons(explorer, hosted, order, names, newNames, ink, newInk) : std::move(explorer);
+    std::vector<std::wstring> missingMetaExes;
+    std::vector<TrayIcon> next = hostedActive ? MergeSnapshotIcons(explorer, hosted, order, names, missingMetaExes, ink, newInk) : std::move(explorer);
     bool changed = false;
     {
         std::lock_guard g(mutex_);
-        InsertCapped(hostNames_, newNames);
-        if (agent ? (desktopAgent_.load() == agent) : (host_.get() == hostPtr))
-            InsertCapped(hostInk_, newInk);
-        changed = !snapshot_ || next.size() != snapshot_->size() || !std::equal(next.begin(), next.end(), snapshot_->begin(), SameTrayIcon);
+        for (const auto& h : hosted)
+            if (!h.exe.empty() && hostNames_.contains(h.exe))
+                hostNameTouch_[h.exe] = ++hostNameGen_;
+        std::erase_if(missingMetaExes, [&](const std::wstring& exe) { return hostNames_.contains(exe) || hostNamesAttempted_.contains(exe); });
+        if (!missingMetaExes.empty())
+            EnqueueMetaJobLocked(std::move(missingMetaExes));
+        if ((agent ? (desktopAgent_.load() == agent) : (host_.get() == hostPtr)) && !newInk.empty()) {
+            if (hostInk_.size() > 256)
+                hostInk_.clear();
+            hostInk_.insert(newInk.begin(), newInk.end());
+        }
+        changed = !snapshot_ || next.size() != snapshot_->size() || !std::equal(next.begin(), next.end(), snapshot_->begin(), tray_detail::SameTrayIcon);
         if (changed)
             snapshot_ = std::make_shared<const std::vector<TrayIcon>>(std::move(next));
     }
@@ -695,8 +640,8 @@ bool TrayModel::DequeueWorkerJob(WorkerState& ws, Job& job)
         cv_.wait_until(g, ws.retryAt, [&] { return stop_ || !jobs_.empty(); });
     if (stop_)
         return false;
-    return jobs_.empty() ? (job.refresh = true, ws.retryAt = std::chrono::steady_clock::time_point::max(), true) :
-                           (job = jobs_.front(), jobs_.pop_front(), true);
+    tray_detail::DequeueOrRecoveryRefresh(jobs_, job, ws.retryAt);
+    return true;
 }
 
 void TrayModel::RunRefreshJob(WorkerState& ws, const tray::ShellSession& session, ULONGLONG findStart)
@@ -715,6 +660,7 @@ void TrayModel::RunRefreshJob(WorkerState& ws, const tray::ShellSession& session
     }
     if (!session.Valid())
         buttons.clear(), match.clear(), available = false;
+    const bool allowAppIcon = tray_detail::AllowCoreRecordAppIconResolve(desktopAgent_.load() != nullptr, CurrentPrivilegeMode());
     std::vector<TrayIcon> icons;
     std::set<std::wstring> livePictures;
     int recognised = 0;
@@ -724,24 +670,23 @@ void TrayModel::RunRefreshJob(WorkerState& ws, const tray::ShellSession& session
         t.runtimeId = buttons[b].runtimeId, t.shell = session, t.matchMethod = tray::MethodName(buttons[b].method), t.fromRecord = !buttons[b].element;
         if (match[b] >= 0) {
             const tray_detail::Record& r = records[size_t(match[b])];
-            t.exe = r.exe, t.order = r.order, ++recognised, livePictures.insert(r.id);
+            t.exe = r.exe, t.packageFamily = !r.packageFamily.empty() ? r.packageFamily : ExtractPackageFamilyName(r.exe);
+            t.order = r.order, ++recognised, livePictures.insert(r.id);
             auto& pic = ws.pictures[r.id];
-            ResolveRecordPicture(r, t.recordId, pic, ws.nextImageVersion);
+            ResolveRecordPicture(r, t.recordId, pic, ws.nextImageVersion, allowAppIcon);
             t.imageVersion = pic.version, t.image = pic.image, t.inked = pic.inked, t.inkedOnLight = pic.inkedOnLight;
         }
         icons.push_back(std::move(t));
     }
-    icons = InWindowsOrder(std::move(icons));
+    icons = tray_detail::InWindowsOrder(std::move(icons));
     std::erase_if(ws.pictures, [&](const auto& item) { return !livePictures.contains(item.first); });
     std::map<std::wstring, size_t> windowsOrder = BuildWindowsOrder(records);
     bool explorerChanged = false;
     {
         std::lock_guard g(mutex_);
-        const bool orderChanged = windowsOrder != windowsOrder_;
-        explorerChanged = !loaded_ || available != available_ || orderChanged || icons.size() != icons_.size() ||
-                          !std::equal(icons.begin(), icons.end(), icons_.begin(), SameTrayIcon);
-        windowsOrder_ = std::move(windowsOrder);
-        icons_ = std::move(icons), loaded_ = true, available_ = available;
+        explorerChanged = !loaded_ || available != available_ || windowsOrder != windowsOrder_ || icons.size() != icons_.size() ||
+                          !std::equal(icons.begin(), icons.end(), icons_.begin(), tray_detail::SameTrayIcon);
+        windowsOrder_ = std::move(windowsOrder), icons_ = std::move(icons), loaded_ = true, available_ = available;
     }
     if (explorerChanged || session != lastReconcileSession_ || diagnostics.records != lastReconcileRecords_ || diagnostics.live != lastReconcileLive_) {
         lastReconcileSession_ = session, lastReconcileRecords_ = diagnostics.records, lastReconcileLive_ = diagnostics.live;
@@ -758,12 +703,19 @@ void TrayModel::Worker()
 {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     WorkerState ws;
-    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(ws.uia.put()))))
-        if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(ws.uia.put()))))
-            Log(L"tray: UI Automation unavailable");
+    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(ws.uia.put()))) &&
+        FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(ws.uia.put()))))
+        Log(L"tray: UI Automation unavailable");
     if (auto options = ws.uia.try_as<IUIAutomation2>())
         options->put_ConnectionTimeout(250), options->put_TransactionTimeout(250);
-    for (Job job; DequeueWorkerJob(ws, job);) {
+    for (;;) {
+        Job job;
+        if (!DequeueWorkerJob(ws, job))
+            break;
+        if (job.resolveMeta) {
+            RunMetaJob(job.metaExes);
+            continue;
+        }
         if (!ws.uia) {
             if (!job.refresh)
                 PostMessageW(notify_, msg_, tray_detail::ShowOverflow(nullptr, stopEvent_) ? 2 : 3, 0);

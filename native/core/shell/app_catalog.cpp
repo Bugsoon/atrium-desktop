@@ -406,12 +406,17 @@ void AppCatalog::Worker()
 
 bool AppCatalog::Launch(const CatalogApp& app)
 {
+    const CatalogLaunchSpec spec = BuildCatalogLaunchSpec(app);
     LaunchRequest req;
-    req.target = ShellTarget(app.id);
-    if (IsPath(app.id))
-        req.kind = Fold(app.id).ends_with(L".lnk") ? LaunchTargetKind::Shortcut : LaunchTargetKind::Executable;
-    else if (app.id.starts_with(L"::{"))
+    req.target = spec.target;
+    req.parameters = spec.parameters;
+    req.workingDirectory = spec.workingDirectory;
+    if (spec.isShortcut)
+        req.kind = LaunchTargetKind::Shortcut;
+    else if (spec.isUri)
         req.kind = LaunchTargetKind::Uri;
+    else if (spec.isExecutable)
+        req.kind = LaunchTargetKind::Executable;
     else
         req.kind = LaunchTargetKind::AppUserModelId;
     req.privilege = LaunchPrivilege::ShellDefault;
@@ -436,26 +441,25 @@ std::wstring AppCatalog::FileLocation(const CatalogApp& app)
 bool AppCatalog::LaunchAsAdmin(const CatalogApp& app)
 {
     // The shortcut keeps its arguments and working folder; without one, the exe with the link's arguments.
-    const bool link = IsPath(app.id) && GetFileAttributesW(app.id.c_str()) != INVALID_FILE_ATTRIBUTES;
-    const std::wstring file = link ? app.id : app.target;
-    if (file.empty() || GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES)
+    const bool linkExists = IsPath(app.id) && Fold(app.id).ends_with(L".lnk") && GetFileAttributesW(app.id.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const CatalogLaunchSpec spec = BuildCatalogAdminLaunchSpec(app, linkExists);
+    if (spec.target.empty() || GetFileAttributesW(spec.target.c_str()) == INVALID_FILE_ATTRIBUTES)
         return false;
-    const std::wstring dir = link ? std::wstring() : file.substr(0, file.find_last_of(L"\\/"));
     LaunchRequest req;
-    req.target = file;
-    req.parameters = link ? std::wstring() : app.args;
-    req.workingDirectory = dir;
+    req.target = spec.target;
+    req.parameters = spec.parameters;
+    req.workingDirectory = spec.workingDirectory;
     req.verb = L"runas";
-    req.kind = link ? LaunchTargetKind::Shortcut : LaunchTargetKind::Executable;
+    req.kind = spec.isShortcut ? LaunchTargetKind::Shortcut : LaunchTargetKind::Executable;
     req.privilege = LaunchPrivilege::RequestElevation;
 
     const LaunchResult result = ShellLaunch(req);
     if (result.outcome != LaunchOutcome::Succeeded) {
         if (result.error != ERROR_CANCELLED && result.outcome != LaunchOutcome::TimedOutOrUnknown)
-            Log(L"catalog: elevated launch of %s failed (%lu)", file.c_str(), result.error);
+            Log(L"catalog: elevated launch of %s failed (%lu)", spec.target.c_str(), result.error);
         return false;
     }
-    Log(L"catalog: launched %s as administrator", file.c_str());
+    Log(L"catalog: launched %s as administrator", spec.target.c_str());
     return true;
 }
 

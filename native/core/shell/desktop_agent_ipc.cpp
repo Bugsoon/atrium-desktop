@@ -1,6 +1,7 @@
 #include "shell/desktop_agent_ipc.h"
 
 #include "log.h"
+#include "shell/pipe_io.h"
 #include "win32_path.h"
 
 #include <aclapi.h>
@@ -227,6 +228,10 @@ json::JsonObject TrayIconToJson(const AgentTrayIconDto& icon)
     SetNum(obj, L"version", icon.version), SetBool(obj, L"showTip", icon.showTip), SetStr(obj, L"tip", icon.tip), SetStr(obj, L"exe", icon.exe);
     SetNum(obj, L"pid", icon.pid), SetStr(obj, L"imageVersion", std::to_wstring(icon.imageVersion)), SetBool(obj, L"hidden", icon.hidden);
     SetStr(obj, L"added", std::to_wstring(icon.added)), SetBool(obj, L"flashing", icon.flashing);
+    if (!icon.packageFamily.empty())
+        SetStr(obj, L"packageFamily", icon.packageFamily);
+    if (icon.imageIsFallback)
+        SetBool(obj, L"imageIsFallback", true);
     if (icon.width > 0 && icon.height > 0 && !icon.pixels.empty())
         SetNum(obj, L"width", icon.width), SetNum(obj, L"height", icon.height), SetStr(obj, L"pixels", EncodeBase64(icon.pixels));
     return obj;
@@ -240,7 +245,8 @@ bool JsonToTrayIcon(const json::JsonObject& obj, AgentTrayIconDto& out)
         !ReadInt(obj, L"callback", cb) || !ReadInt(obj, L"version", ver) || !ReadBool(obj, L"showTip", out.showTip) ||
         !ReadString(obj, L"tip", out.tip, kMaxAgentPathLength) || !ReadString(obj, L"exe", out.exe, kMaxAgentPathLength) || !ReadInt(obj, L"pid", out.pid) ||
         !ReadUint64(obj, L"imageVersion", out.imageVersion) || !ReadBool(obj, L"hidden", out.hidden) || !ReadUint64(obj, L"added", out.added) ||
-        !ReadBool(obj, L"flashing", out.flashing)) {
+        !ReadBool(obj, L"flashing", out.flashing) || !ReadString(obj, L"packageFamily", out.packageFamily, kMaxAgentPackageFamilyLength, false) ||
+        !ReadBool(obj, L"imageIsFallback", out.imageIsFallback, false)) {
         return false;
     }
     out.uid = static_cast<UINT>(uid), out.callback = static_cast<UINT>(cb), out.version = static_cast<UINT>(ver);
@@ -323,36 +329,6 @@ bool ParseDropEvent(const json::JsonObject& o, AgentEventMessage& out)
         out.paths.push_back(std::move(p));
     }
     return IsValidAgentDropPayload(out.key, out.paths);
-}
-
-bool WaitOverlapped(HANDLE pipe, OVERLAPPED& ov, HANDLE quitEvent, DWORD timeoutMs, DWORD& bytes, DWORD& error)
-{
-    HANDLE handles[2] = {ov.hEvent, quitEvent};
-    const DWORD wait = WaitForMultipleObjects(quitEvent ? 2U : 1U, handles, FALSE, timeoutMs);
-    if (wait != WAIT_OBJECT_0) {
-        CancelIoEx(pipe, &ov);
-        if (GetOverlappedResult(pipe, &ov, &bytes, TRUE)) {
-            error = ERROR_SUCCESS;
-            return true;
-        }
-        const DWORD resErr = GetLastError();
-        if (resErr == ERROR_MORE_DATA) {
-            error = ERROR_MORE_DATA;
-            return true;
-        }
-        error = (resErr == ERROR_OPERATION_ABORTED) ? ((wait == WAIT_TIMEOUT) ? ERROR_TIMEOUT : ERROR_OPERATION_ABORTED) : resErr;
-        return false;
-    }
-    error = GetOverlappedResult(pipe, &ov, &bytes, FALSE) ? ERROR_SUCCESS : GetLastError();
-    return error == ERROR_SUCCESS || error == ERROR_MORE_DATA;
-}
-
-DWORD RemainingTimeout(ULONGLONG deadline, DWORD totalTimeoutMs)
-{
-    if (totalTimeoutMs == INFINITE)
-        return INFINITE;
-    const ULONGLONG now = GetTickCount64();
-    return now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
 }
 
 bool VerifyImpersonatedClientSid(HANDLE pipe, const std::wstring& expectedSid)
@@ -648,66 +624,17 @@ bool VerifyNamedPipePeerProcess(HANDLE pipe, bool isServerSide, const std::wstri
 
 bool ConnectNamedPipeOverlapped(HANDLE pipe, OVERLAPPED& ov, HANDLE quitEvent)
 {
-    ResetEvent(ov.hEvent);
-    if (ConnectNamedPipe(pipe, &ov))
-        return true;
-    DWORD bytes = 0, error = GetLastError();
-    return error == ERROR_IO_PENDING ? WaitOverlapped(pipe, ov, quitEvent, INFINITE, bytes, error) : (error == ERROR_PIPE_CONNECTED || error == ERROR_SUCCESS);
+    return ConnectPipeOverlapped(pipe, ov, quitEvent) == PipeConnectResult::Connected;
 }
 
-bool ReadPipeMessageTimed(HANDLE pipe, OVERLAPPED& ov, HANDLE quitEvent, DWORD timeoutMs, std::string& messageOut, bool& disconnectedOut)
+bool ReadPipeMessageTimed(HANDLE pipe, OVERLAPPED& ov, HANDLE quitEvent, DWORD timeoutMs, std::string& messageOut, bool& disconnectedOut, DWORD* lastErrorOut)
 {
-    messageOut.clear();
-    disconnectedOut = false;
-    const ULONGLONG deadline = timeoutMs == INFINITE ? 0 : GetTickCount64() + timeoutMs;
-    std::string buffer(kPipeChunkBytes, '\0');
-    DWORD error = 0;
-    do {
-        ResetEvent(ov.hEvent);
-        DWORD bytes = 0;
-        if (!ReadFile(pipe, buffer.data(), kPipeChunkBytes, &bytes, &ov)) {
-            error = GetLastError();
-            const bool pendingFail = (error == ERROR_IO_PENDING && !WaitOverlapped(pipe, ov, quitEvent, RemainingTimeout(deadline, timeoutMs), bytes, error));
-            if (pendingFail || (error != ERROR_IO_PENDING && error != ERROR_MORE_DATA && error != ERROR_SUCCESS)) {
-                disconnectedOut = (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_NO_DATA);
-                return false;
-            }
-        } else {
-            error = ERROR_SUCCESS;
-        }
-        if (messageOut.size() + bytes > kMaxAgentMessageBytes)
-            return false;
-        messageOut.append(buffer.data(), bytes);
-    } while (error == ERROR_MORE_DATA);
-    return !messageOut.empty();
+    return ReadPipeMessageOverlappedTimed(pipe, ov, quitEvent, timeoutMs, kPipeChunkBytes, kMaxAgentMessageBytes, messageOut, disconnectedOut, lastErrorOut);
 }
 
-bool WritePipeMessageTimed(HANDLE pipe, OVERLAPPED& ov, HANDLE quitEvent, DWORD timeoutMs, const std::string& message, bool* writeMayHaveSentOut = nullptr)
+bool WritePipeMessageOverlapped(HANDLE pipe, OVERLAPPED& ov, HANDLE quitEvent, const std::string& message, DWORD* lastErrorOut)
 {
-    if (writeMayHaveSentOut)
-        *writeMayHaveSentOut = false;
-    if (message.size() > kMaxAgentMessageBytes)
-        return false;
-    ResetEvent(ov.hEvent);
-    DWORD bytes = 0;
-    if (!WriteFile(pipe, message.data(), static_cast<DWORD>(message.size()), &bytes, &ov)) {
-        DWORD error = GetLastError();
-        if (error != ERROR_IO_PENDING)
-            return false;
-        if (!WaitOverlapped(pipe, ov, quitEvent, timeoutMs, bytes, error)) {
-            if (writeMayHaveSentOut)
-                *writeMayHaveSentOut = (bytes > 0 || (error != ERROR_TIMEOUT && error != ERROR_OPERATION_ABORTED));
-            return false;
-        }
-    }
-    if (writeMayHaveSentOut)
-        *writeMayHaveSentOut = true;
-    return bytes == message.size();
-}
-
-bool WritePipeMessageOverlapped(HANDLE pipe, OVERLAPPED& ov, HANDLE quitEvent, const std::string& message)
-{
-    return WritePipeMessageTimed(pipe, ov, quitEvent, INFINITE, message);
+    return WritePipeMessageOverlappedTimed(pipe, ov, quitEvent, INFINITE, kMaxAgentMessageBytes, message, nullptr, lastErrorOut);
 }
 
 HANDLE ConnectSameUserPipeClient(const std::wstring& pipeName, DWORD timeoutMs, HANDLE quitEvent)
@@ -740,38 +667,62 @@ HANDLE ConnectSameUserPipeClient(const std::wstring& pipeName, DWORD timeoutMs, 
     }
 }
 
-bool SendPipeRequestOverlapped(HANDLE pipe, const std::string& request, std::string& replyOut, DWORD timeoutMs, HANDLE quitEvent, bool* writeCompletedOut)
+bool SendPipeRequestOverlapped(HANDLE pipe, const std::string& request, std::string& replyOut, DWORD timeoutMs, HANDLE quitEvent, bool* writeCompletedOut,
+                               DWORD* lastErrorOut)
 {
     replyOut.clear();
     if (writeCompletedOut)
         *writeCompletedOut = false;
-    const winrt::handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    if (pipe == INVALID_HANDLE_VALUE || request.empty() || request.size() > kMaxAgentMessageBytes || !event)
+    if (lastErrorOut)
+        *lastErrorOut = ERROR_SUCCESS;
+    if (pipe == INVALID_HANDLE_VALUE || request.empty() || request.size() > kMaxAgentMessageBytes) {
+        if (lastErrorOut)
+            *lastErrorOut = ERROR_INVALID_PARAMETER;
         return false;
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    }
+    const winrt::handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!event) {
+        if (lastErrorOut)
+            *lastErrorOut = GetLastError();
+        return false;
+    }
+    const ULONGLONG deadline = timeoutMs == INFINITE ? 0 : GetTickCount64() + timeoutMs;
+    auto remainingMs = [&]() -> DWORD {
+        if (timeoutMs == INFINITE)
+            return INFINITE;
+        const ULONGLONG now = GetTickCount64();
+        return now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
+    };
     OVERLAPPED ov{};
     ov.hEvent = event.get();
     bool writeCompleted = false;
-    const bool writeOk = WritePipeMessageTimed(pipe, ov, quitEvent, RemainingTimeout(deadline, timeoutMs), request, &writeCompleted);
+    const bool writeOk = WritePipeMessageOverlappedTimed(pipe, ov, quitEvent, remainingMs(), kMaxAgentMessageBytes, request, &writeCompleted, lastErrorOut);
     if (writeCompletedOut)
         *writeCompletedOut = writeCompleted;
     if (!writeOk)
         return false;
-    const DWORD remaining = RemainingTimeout(deadline, timeoutMs);
-    if (remaining == 0)
+    const DWORD remaining = remainingMs();
+    if (remaining == 0) {
+        if (lastErrorOut)
+            *lastErrorOut = ERROR_TIMEOUT;
         return false;
+    }
     bool disconnected = false;
-    return ReadPipeMessageTimed(pipe, ov, quitEvent, remaining, replyOut, disconnected);
+    return ReadPipeMessageOverlappedTimed(pipe, ov, quitEvent, remaining, kPipeChunkBytes, kMaxAgentMessageBytes, replyOut, disconnected, lastErrorOut);
 }
 
 bool SendNamedPipeOneShot(const std::wstring& pipeName, const std::string& request, std::string& replyOut, DWORD timeoutMs, HANDLE quitEvent)
 {
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-    const winrt::handle pipe{ConnectSameUserPipeClient(pipeName, timeoutMs, quitEvent)};
-    if (pipe.get() == INVALID_HANDLE_VALUE || !pipe)
+    const ULONGLONG deadline = timeoutMs == INFINITE ? 0 : GetTickCount64() + timeoutMs;
+    const winrt::file_handle pipe{ConnectSameUserPipeClient(pipeName, timeoutMs, quitEvent)};
+    if (!pipe)
         return false;
-    const DWORD remaining = RemainingTimeout(deadline, timeoutMs);
-    return SendPipeRequestOverlapped(pipe.get(), request, replyOut, remaining > 0 ? remaining : 1, quitEvent);
+    DWORD remaining = INFINITE;
+    if (timeoutMs != INFINITE) {
+        const ULONGLONG now = GetTickCount64();
+        remaining = now >= deadline ? 1 : static_cast<DWORD>(deadline - now);
+    }
+    return SendPipeRequestOverlapped(pipe.get(), request, replyOut, remaining, quitEvent);
 }
 
 } // namespace atrium

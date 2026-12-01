@@ -88,6 +88,16 @@ inline std::wstring ExeStemFolded(const std::wstring& path)
     return folded;
 }
 
+inline std::wstring ParentDirectoryPath(std::wstring_view path)
+{
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring_view::npos)
+        return {};
+    const bool driveRoot = slash == 2 && path[1] == L':';
+    const bool extendedDriveRoot = slash == 6 && (path.starts_with(L"\\\\?\\") || path.starts_with(L"\\\\.\\")) && path[5] == L':';
+    return std::wstring(path.substr(0, (driveRoot || extendedDriveRoot) ? slash + 1 : slash));
+}
+
 inline std::wstring ProcessAumid(HANDLE process)
 {
     if (!process)
@@ -259,6 +269,31 @@ inline std::wstring SanitizeAutoPlayText(const std::wstring& raw, UINT oemCp = G
         start = nl + 1;
     }
     return out;
+}
+
+inline std::wstring ExtractPackageFamilyName(std::wstring_view aumidOrWindowsAppsExe)
+{
+    if (aumidOrWindowsAppsExe.empty())
+        return {};
+    const std::wstring folded = FoldCase(std::wstring(aumidOrWindowsAppsExe));
+    if (const size_t at = (std::min)(folded.find(L"\\windowsapps\\"), folded.find(L"/windowsapps/")); at != std::wstring::npos) {
+        const size_t start = at + 13;
+        const size_t end = folded.find_first_of(L"\\/", start);
+        if (end == std::wstring::npos)
+            return {};
+        const std::wstring_view folder = std::wstring_view(folded).substr(start, end - start);
+        const size_t first = folder.find(L'_'), last = folder.rfind(L'_');
+        if (first == std::wstring_view::npos || last == first || first == 0 || last + 1 >= folder.size())
+            return {};
+        return std::wstring(folder.substr(0, first)) + L"_" + std::wstring(folder.substr(last + 1));
+    }
+    if (const size_t bang = folded.find(L'!'); bang != std::wstring::npos) {
+        const std::wstring_view prefix = std::wstring_view(folded).substr(0, bang);
+        const size_t us = prefix.find(L'_');
+        if (us != std::wstring_view::npos && us > 0 && us + 1 < prefix.size())
+            return std::wstring(prefix);
+    }
+    return {};
 }
 
 } // namespace atrium

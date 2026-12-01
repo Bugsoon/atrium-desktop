@@ -111,7 +111,7 @@ private:
     enum class SendCommandOutcome { Succeeded, RejectedBeforeWrite, FailedOrTimedOutAfterWrite };
 
     void EvtServerLoop();
-    void ServeEvtPipe(HANDLE pipe);
+    bool ServeEvtPipe(HANDLE pipe);
     bool VerifyEvtPeer(HANDLE pipe, uint64_t& verifiedEpochOut);
     bool IsEvtEpochValidLocked(uint64_t verifiedEpoch) const;
     bool ApplyTraySnapshot(const AgentTraySnapshot& snapshot, uint64_t verifiedEpoch, bool& yieldChangedOut);
@@ -178,6 +178,7 @@ private:
     std::mutex activeEvtPipeMutex_;
     HANDLE activeEvtPipe_ = INVALID_HANDLE_VALUE;
     HANDLE activeEvtCancelEvent_ = nullptr;
+    RateLimitedLogGate evtLogGate_{5000};
     std::mutex cmdPipeMutex_;
     HANDLE cmdPipe_ = INVALID_HANDLE_VALUE;
     uint64_t cmdPipeEpoch_ = 0;

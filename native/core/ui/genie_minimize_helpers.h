@@ -8,7 +8,9 @@
 #include <dwmapi.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <span>
 #include <string>
 #include <vector>
@@ -79,6 +81,28 @@ template<class FlightRange> RECT CollectFlightBounds(const FlightRange& flights,
     }
     const RECT tight = ComputeTightFlightBounds(rects, clampBounds, kBoundsPadPx);
     return IsRectEmpty(&tight) ? MonitorRect(rects.front()) : tight;
+}
+
+// The large picture at the window's monitor resolution (1:1 for a 4K window), never below the old 1600 px.
+inline int LargePictureMax(HWND h)
+{
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
+        return 1600;
+    const LONG side = std::max(mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top);
+    return std::clamp(int(side), 1600, 3840);
+}
+
+inline bool SameSize(const RECT& a, const RECT& b)
+{
+    return std::abs((a.right - a.left) - (b.right - b.left)) <= 2 && std::abs((a.bottom - a.top) - (b.bottom - b.top)) <= 2;
+}
+
+// A window covering its whole monitor (fullscreen video, presentations): no layer is laid over it ahead of time.
+inline bool CoversMonitor(const RECT& frame)
+{
+    const RECT m = MonitorRect(frame);
+    return frame.left <= m.left && frame.top <= m.top && frame.right >= m.right && frame.bottom >= m.bottom;
 }
 
 inline bool Minimizable(HWND h)

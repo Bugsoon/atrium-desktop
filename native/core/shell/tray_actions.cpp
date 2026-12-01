@@ -337,9 +337,11 @@ bool ResponseChanged(const ResponseState& before, const ResponseState& after, tr
 bool ForegroundExisting(const std::wstring& exe, HANDLE stopEvent)
 {
     const auto state = CaptureResponse(exe, 0, tray::Action::Left);
+    bool anyAppWindow = false;
     for (HWND h : state.visible) {
         if (GetWindow(h, GW_OWNER) || (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
             continue;
+        anyAppWindow = true;
         if (IsIconic(h))
             ShowWindowAsync(h, SW_RESTORE);
         SetForegroundWindow(h);
@@ -349,6 +351,22 @@ bool ForegroundExisting(const std::wstring& exe, HANDLE stopEvent)
             if (!tray_detail::WaitStep(stopEvent, 20))
                 return false;
         }
+    }
+    // An app closed to its tray icon has only a hidden main window: show that one (#160).
+    if (anyAppWindow)
+        return false;
+    const HWND hidden = detail::FindHiddenMainWindowForExe(exe);
+    if (!hidden)
+        return false;
+    ShowWindowAsync(hidden, IsIconic(hidden) ? SW_RESTORE : SW_SHOW);
+    for (int i = 0; i < 10; ++i) {
+        if (IsWindowVisible(hidden)) {
+            SetForegroundWindow(hidden);
+            Log(L"tray: %s's hidden main window shown", PathFindFileNameW(exe.c_str()));
+            return true;
+        }
+        if (!tray_detail::WaitStep(stopEvent, 20))
+            return false;
     }
     return false;
 }
@@ -709,27 +727,16 @@ bool TrayModel::OpenExisting(const std::wstring& exe, DWORD preferredPid)
 {
     if (exe.empty())
         return false;
+    std::wstring lowerExe = FoldCase(exe);
     const std::vector<TrayIcon> current = Icons();
-    const TrayIcon* chosen = nullptr;
-    for (const TrayIcon& icon : current) {
-        if (icon.exe.empty() || _wcsicmp(AppExecutable(icon.exe).c_str(), exe.c_str()) != 0)
-            continue;
-        if (!chosen || (!chosen->flashing && icon.flashing) || (preferredPid && icon.pid == preferredPid)) {
-            chosen = &icon;
-            if (preferredPid && icon.pid == preferredPid)
-                break;
-        }
-    }
-    if (chosen)
+    if (const TrayIcon* chosen = tray_detail::SelectOpenExistingIcon(current, lowerExe, preferredPid))
         return OpenIcon(*chosen);
-    std::wstring lowerExe = exe;
-    LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, lowerExe.c_str(), int(lowerExe.size()), lowerExe.data(), int(lowerExe.size()), nullptr, nullptr, 0);
     std::wstring fileName = PathFindFileNameW(lowerExe.c_str());
     if (MessengerOfProgram(fileName) == Messenger::None || !detail::ProcessRuns(exe))
         return false;
     TrayIcon icon;
     icon.exe = std::move(lowerExe);
-    if (const auto it = std::ranges::find_if(current, [&](const TrayIcon& t) { return t.exe == icon.exe; }); it != current.end())
+    if (const auto it = std::ranges::find_if(current, [&](const TrayIcon& t) { return tray_detail::IconMatchesTrustedExe(t, icon.exe); }); it != current.end())
         icon = *it;
     return OpenIcon(icon);
 }

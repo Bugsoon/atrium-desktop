@@ -3,10 +3,12 @@
 #include "log.h"
 #include "shell/shell_icon.h"
 #include "shell/shell_taskbar.h"
+#include "shell/task_model.h"
 #include "shell/tray_host_wire.h"
 #include "shell/tray_match.h"
 #include "win32_path.h"
 
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <tlhelp32.h>
@@ -36,25 +38,38 @@ constexpr DWORD kForwardMs = 4000;      // as long as an app waits for Explorer 
 constexpr uint64_t kImageBase = 1ull << 62; // apart from TrayModel's own picture versions
 constexpr wchar_t kTaskband[] = L"TaskbandHWND"; // Explorer's MSTaskSwWClass, on its Shell_TrayWnd
 
-std::wstring ProcessPath(DWORD pid)
-{
-    std::wstring out;
-    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
-        wchar_t path[MAX_PATH * 2];
-        DWORD size = DWORD(std::size(path));
-        if (QueryFullProcessImageNameW(p, 0, path, &size))
-            out.assign(path, size);
-        CloseHandle(p);
-    }
-    return out;
-}
-
 DWORD PidOf(HWND h)
 {
     DWORD pid = 0;
     if (h)
         GetWindowThreadProcessId(h, &pid);
     return pid;
+}
+
+void QueryOwnerIdentity(HWND hwnd, DWORD& pidOut, std::wstring& exeOut, std::wstring& familyOut)
+{
+    pidOut = PidOf(hwnd), exeOut.clear(), familyOut.clear();
+    if (!pidOut)
+        return;
+    if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pidOut)) {
+        if (const std::wstring path = ProcessImagePath(proc); !path.empty())
+            exeOut = FoldCase(path), familyOut = ExtractPackageFamilyName(exeOut);
+        if (familyOut.empty())
+            familyOut = ExtractPackageFamilyName(ProcessAumid(proc));
+        CloseHandle(proc);
+    }
+}
+
+bool ResolveFallbackArtwork(const std::wstring& exe, const std::wstring& packageFamily, IconImage& img)
+{
+    if (LoadAtriumIcon(exe, 64, img))
+        return true;
+    if (!packageFamily.empty()) {
+        if (const std::wstring aumid = detail::PackagedAumidForExe(exe); !aumid.empty())
+            if (LoadShellImage(detail::AppsFolderPath(aumid), 64, img))
+                return true;
+    }
+    return LoadShellImage(exe, 64, img);
 }
 
 // The shell's process: the desktop's (Explorer, or whatever shell Windows runs).
@@ -79,25 +94,24 @@ bool StartAllBackDisabled()
            disabled != 0;
 }
 
-const wchar_t* Name(DWORD message)
+void UpdateRecordIconFields(HostIcon& icon, const NotifyIconData32& nid, std::shared_ptr<const IconImage> image, uint64_t& nextImage, uint64_t imageBase)
 {
-    return message == NIM_ADD        ? L"add" :
-           message == NIM_MODIFY     ? L"modify" :
-           message == NIM_DELETE     ? L"delete" :
-           message == NIM_SETFOCUS   ? L"focus" :
-           message == NIM_SETVERSION ? L"version" :
-                                       L"?";
-}
-
-const wchar_t* Name(tray::HostAction action)
-{
-    return action == tray::HostAction::Left               ? L"click" :
-           action == tray::HostAction::Right              ? L"right click" :
-           action == tray::HostAction::Middle             ? L"middle click" :
-           action == tray::HostAction::Double             ? L"double click" :
-           action == tray::HostAction::DoubleContinuation ? L"second click" :
-           action == tray::HostAction::Open               ? L"open" :
-                                                            L"hover";
+    icon.uid = nid.uID;
+    if (nid.uFlags & NIF_MESSAGE)
+        icon.callback = nid.uCallbackMessage;
+    if ((nid.uFlags & NIF_ICON) && image) {
+        icon.imageVersion = imageBase + ++nextImage;
+        tray::RecordIconPicture(icon.flash, GetTickCount64(), HashIconImage(*image));
+        icon.image = std::move(image), icon.imageIsFallback = false, icon.flashUntil = icon.flash.until;
+    }
+    if (nid.uFlags & NIF_TIP) {
+        std::wstring tip = tray::RepairMojibakeTip(std::wstring(nid.szTip, wcsnlen(nid.szTip, std::size(nid.szTip))));
+        if (!tip.empty() || icon.tip.empty())
+            icon.tip = std::move(tip);
+    }
+    icon.showTip = (nid.uFlags & NIF_SHOWTIP) != 0 || icon.showTip;
+    if ((nid.uFlags & NIF_STATE) && (nid.dwStateMask & NIS_HIDDEN))
+        icon.hidden = (nid.dwState & NIS_HIDDEN) != 0;
 }
 
 } // namespace
@@ -132,8 +146,15 @@ TrayHost::~TrayHost()
     }
     if (stop_)
         SetEvent(stop_);
+    {
+        std::lock_guard g(artworkMutex_);
+        artworkStop_ = true;
+    }
+    artworkCv_.notify_all();
     if (thread_.joinable())
         thread_.join();
+    if (artworkThread_.joinable())
+        artworkThread_.join();
     if (ready_)
         CloseHandle(ready_);
     if (stop_)
@@ -181,8 +202,7 @@ void TrayHost::Run()
     HWINEVENTHOOK shown = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, ShellEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     HWINEVENTHOOK foreground =
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ShellEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    KeepFirst();
-    SetTimer(w, kKeepTimer, kKeepMs, nullptr), SetTimer(w, kPruneTimer, kPruneMs, nullptr);
+    KeepFirst(), SetTimer(w, kKeepTimer, kKeepMs, nullptr), SetTimer(w, kPruneTimer, kPruneMs, nullptr);
     if (ready_)
         SetEvent(ready_);
     if (!yielded_ && !stopping_)
@@ -196,11 +216,9 @@ void TrayHost::Run()
             }
             TranslateMessage(&m), DispatchMessageW(&m);
         }
-        if (!quit && WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
-            const DWORD wait = MsgWaitForMultipleObjectsEx(1, &stop_, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED)
-                break;
-        }
+        if (!quit && WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0 &&
+            MsgWaitForMultipleObjectsEx(1, &stop_, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) != WAIT_OBJECT_0 + 1)
+            break;
     }
     if (IsWindow(w))
         RemovePropW(w, kTaskband), DestroyWindow(w);
@@ -258,10 +276,7 @@ void TrayHost::OnTimer(HWND h, WPARAM w)
         }
         if (dirty_.exchange(false)) {
             LogList();
-            if (onIconsChange_)
-                onIconsChange_();
-            else if (notify_)
-                PostMessageW(notify_, msg_, 0, 0);
+            NotifyIcons();
         }
     } else if (w == kPruneTimer) {
         Prune();
@@ -291,10 +306,8 @@ LRESULT TrayHost::Message(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_DESTROY: PostQuitMessage(0); return 0;
     default: break;
     }
-    if (m == quit_ && InSendMessageEx(nullptr) == ISMEX_NOSEND) { // posted by ~TrayHost
-        RemovePropW(h, kTaskband), DestroyWindow(h);
-        return 0;
-    }
+    if (m == quit_ && InSendMessageEx(nullptr) == ISMEX_NOSEND) // posted by ~TrayHost
+        return RemovePropW(h, kTaskband), DestroyWindow(h), 0;
     if (m == hover_) {
         std::wstring key;
         POINT at{};
@@ -387,9 +400,10 @@ LRESULT TrayHost::OnNotifyIcon(WPARAM w, const COPYDATASTRUCT* cds)
     if (shell && !forwardResult && !loggedRefusedForward_) {
         loggedRefusedForward_ = true;
         const DWORD targetPid = PidOf(shell);
-        const std::wstring targetPath = ProcessPath(targetPid);
-        Log(L"tray host: forward refused msg=%s target=0x%p(%s pid=%lu) sent=%d err=%lu res=%ld accepted=%d", Name(data->message), static_cast<void*>(shell),
-            targetPath.empty() ? L"-" : PathFindFileNameW(targetPath.c_str()), targetPid, sent ? 1 : 0, err, long(forwardResult), result ? 1 : 0);
+        const std::wstring targetPath = ProcessImagePath(targetPid);
+        Log(L"tray host: forward refused msg=%s target=0x%p(%s pid=%lu) sent=%d err=%lu res=%ld accepted=%d", tray::TrayMsgName(data->message),
+            static_cast<void*>(shell), targetPath.empty() ? L"-" : PathFindFileNameW(targetPath.c_str()), targetPid, sent ? 1 : 0, err, long(forwardResult),
+            result ? 1 : 0);
     }
     Record(data->message, cds->cbData, &nid, hwnd, hasGuid, key, std::move(image), result);
     return result;
@@ -400,64 +414,106 @@ void TrayHost::Record(DWORD message, DWORD cbData, const void* nidPtr, HWND hwnd
 {
     const auto& nid = *static_cast<const NotifyIconData32*>(nidPtr);
     const bool hasVersion = cbData >= offsetof(TrayNotifyData, nid.szInfoTitle);
+    const DWORD livePid = hwnd ? PidOf(hwnd) : 0;
+    bool needQuery = false;
+    if (hwnd && (message == NIM_ADD || message == NIM_MODIFY)) {
+        std::lock_guard g(mutex_);
+        const auto it = FindIconLocked(key, hasGuid, hwnd, nid.uID);
+        const HostIcon* cur = (it != icons_.end()) ? &it->second : nullptr;
+        needQuery =
+            tray::ShouldQueryHostOwnerIdentity(cur != nullptr, cur ? cur->hwnd : nullptr, cur ? cur->pid : 0, cur ? cur->exe : std::wstring{}, hwnd, livePid);
+    }
+    bool didQuery = false;
+    DWORD queriedPid = 0;
+    std::wstring queriedExe, queriedFamily;
+    if (needQuery)
+        QueryOwnerIdentity(hwnd, queriedPid, queriedExe, queriedFamily), didQuery = true;
 
-    std::lock_guard g(mutex_);
-    auto it = FindIconLocked(key, hasGuid, hwnd, nid.uID);
-    if (message == NIM_DELETE) {
-        if (it != icons_.end()) {
-            icons_.erase(it);
-            dirty_ = true;
-        }
-        return;
-    }
-    if (message == NIM_SETVERSION) {
-        if (it != icons_.end() && hasVersion) {
-            it->second.version = nid.uVersion;
-            dirty_ = true;
-        }
-        return;
-    }
-    if (message != NIM_ADD && message != NIM_MODIFY)
-        return;
-    if (it == icons_.end()) {
-        // A change of an icon the host has not seen (added before it started, the app
-        // ignored TaskbarCreated) that Explorer took: the host learns it from here.
-        if (!result)
+    std::optional<ArtworkJob> pendingArt;
+    {
+        std::lock_guard g(mutex_);
+        auto it = FindIconLocked(key, hasGuid, hwnd, nid.uID);
+        if (message == NIM_DELETE) {
+            if (it != icons_.end())
+                icons_.erase(it), dirty_ = true;
             return;
-        // The shell's own icons (volume, network...) stay Explorer's: Atrium has its control centre.
-        const DWORD pid = PidOf(hwnd);
-        if (!pid || pid == ShellPid())
+        }
+        if (message == NIM_SETVERSION) {
+            if (it != icons_.end() && hasVersion)
+                it->second.version = nid.uVersion, dirty_ = true;
             return;
-        HostIcon icon;
-        icon.key = key, icon.added = ++nextAdded_;
-        it = icons_.emplace(key, std::move(icon)).first;
+        }
+        if (message != NIM_ADD && message != NIM_MODIFY)
+            return;
+        if (it == icons_.end()) {
+            // A change of an icon the host has not seen (added before it started, the app
+            // ignored TaskbarCreated) that Explorer took: the host learns it from here.
+            // The shell's own icons (volume, network...) stay Explorer's: Atrium has its control centre.
+            const DWORD effectivePid = didQuery ? queriedPid : livePid;
+            if (!result || !effectivePid || effectivePid == ShellPid())
+                return;
+            HostIcon icon;
+            icon.key = key, icon.added = ++nextAdded_;
+            it = icons_.emplace(key, std::move(icon)).first;
+        }
+        HostIcon& icon = it->second;
+        tray::ApplyHostOwnerAndResetStaleArtwork(icon, hwnd, livePid, didQuery, queriedPid, std::move(queriedExe), std::move(queriedFamily));
+        UpdateRecordIconFields(icon, nid, std::move(image), nextImage_, kImageBase);
+        pendingArt = tray::ApplyFallbackCacheOrEnqueue(icon, fallbackCache_, fallbackInFlight_, kMaxArtworkQueue, nextImage_, kImageBase);
+        if (message == NIM_ADD)
+            Log(L"tray host: add '%s' (%s) -> %ld", icon.tip.substr(0, icon.tip.find(L'\n')).c_str(),
+                icon.exe.empty() ? L"-" : PathFindFileNameW(icon.exe.c_str()), long(result));
+        dirty_ = true;
     }
-    HostIcon& icon = it->second;
-    if (hwnd && icon.hwnd != hwnd) {
-        icon.hwnd = hwnd, icon.pid = PidOf(hwnd);
-        if (const std::wstring path = ProcessPath(icon.pid); !path.empty())
-            icon.exe = FoldCase(AppExecutable(path));
+    if (pendingArt && !stopping_.load())
+        QueueArtwork(std::move(*pendingArt));
+}
+
+void TrayHost::QueueArtwork(ArtworkJob job)
+{
+    std::lock_guard g(artworkMutex_);
+    if (artworkStop_ || stopping_.load() || artworkQueue_.size() >= kMaxArtworkQueue)
+        return;
+    artworkQueue_.push_back(std::move(job));
+    if (!artworkThread_.joinable())
+        artworkThread_ = std::thread([this] { ArtworkWorker(); });
+    artworkCv_.notify_one();
+}
+
+void TrayHost::ArtworkWorker()
+{
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    for (;;) {
+        ArtworkJob job;
+        {
+            std::unique_lock g(artworkMutex_);
+            artworkCv_.wait(g, [this] { return artworkStop_ || !artworkQueue_.empty(); });
+            if (artworkStop_)
+                break;
+            job = std::move(artworkQueue_.front()), artworkQueue_.pop_front();
+        }
+        IconImage img;
+        const std::shared_ptr<const IconImage> resolved = (!stopping_.load() && ResolveFallbackArtwork(job.exe, job.packageFamily, img) && !img.Empty()) ?
+                                                              std::make_shared<const IconImage>(std::move(img)) :
+                                                              nullptr;
+        bool updated = false;
+        std::optional<ArtworkJob> refillArt;
+        {
+            std::lock_guard g(mutex_);
+            updated = tray::CompleteFallbackArtworkJob(icons_, fallbackCache_, fallbackOrder_, fallbackInFlight_, kMaxFallbackCache, job, resolved, nextImage_,
+                                                       kImageBase);
+            if (updated)
+                dirty_ = true;
+            if (!stopping_.load())
+                refillArt = tray::PickNextFallbackArtworkJob(icons_, fallbackCache_, fallbackInFlight_, kMaxArtworkQueue);
+        }
+        if (refillArt && !stopping_.load())
+            QueueArtwork(std::move(*refillArt));
+        if (updated && !stopping_.load())
+            NotifyIcons();
     }
-    icon.uid = nid.uID;
-    if (nid.uFlags & NIF_MESSAGE)
-        icon.callback = nid.uCallbackMessage;
-    if ((nid.uFlags & NIF_ICON) && image) {
-        icon.imageVersion = kImageBase + ++nextImage_;
-        tray::RecordIconPicture(icon.flash, GetTickCount64(), HashIconImage(*image));
-        icon.image = std::move(image), icon.flashUntil = icon.flash.until;
-    }
-    if (nid.uFlags & NIF_TIP) {
-        std::wstring tip = tray::RepairMojibakeTip(std::wstring(nid.szTip, wcsnlen(nid.szTip, std::size(nid.szTip))));
-        if (!tip.empty() || icon.tip.empty())
-            icon.tip = std::move(tip);
-    }
-    icon.showTip = (nid.uFlags & NIF_SHOWTIP) != 0 || icon.showTip;
-    if ((nid.uFlags & NIF_STATE) && (nid.dwStateMask & NIS_HIDDEN))
-        icon.hidden = (nid.dwState & NIS_HIDDEN) != 0;
-    if (message == NIM_ADD)
-        Log(L"tray host: add '%s' (%s) -> %ld", icon.tip.substr(0, icon.tip.find(L'\n')).c_str(), icon.exe.empty() ? L"-" : PathFindFileNameW(icon.exe.c_str()),
-            long(result));
-    dirty_ = true;
+    if (SUCCEEDED(comHr))
+        CoUninitialize();
 }
 
 LRESULT TrayHost::OnIconRect(WPARAM w, const COPYDATASTRUCT* cds)
@@ -565,21 +621,13 @@ void TrayHost::HandleExplorerFront(HWND w, ULONGLONG now, bool wasYielded)
     lostAt_ = now;
 }
 
-const wchar_t* YieldReasonName(TrayHostYieldReason reason)
-{
-    return reason == TrayHostYieldReason::OtherProcess ? L"other-process" :
-           reason == TrayHostYieldReason::RapidLoss    ? L"rapid-loss" :
-           reason == TrayHostYieldReason::StartAllBack ? L"startallback" :
-                                                         L"none";
-}
-
 void LogShellTrayWindows()
 {
     std::vector<std::wstring> lines;
     std::wstring signature;
     for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"Shell_TrayWnd", nullptr)) != nullptr;) {
         const DWORD pid = PidOf(h);
-        const std::wstring path = ProcessPath(pid);
+        const std::wstring path = ProcessImagePath(pid);
         wchar_t line[256];
         swprintf_s(line, L"tray diag: Shell_TrayWnd[%zu] hwnd=0x%p pid=%lu exe=%s visible=%d", lines.size(), static_cast<void*>(h), pid,
                    path.empty() ? L"-" : PathFindFileNameW(path.c_str()), IsWindowVisible(h) ? 1 : 0);
@@ -648,34 +696,19 @@ void TrayHost::Prune()
 std::vector<HostIcon> TrayHost::Icons() const
 {
     std::lock_guard g(mutex_);
-    std::vector<HostIcon> out;
-    out.reserve(icons_.size());
-    for (const auto& [key, icon] : icons_)
-        out.push_back(icon);
-    std::ranges::sort(out, [](const HostIcon& a, const HostIcon& b) { return a.added < b.added; });
-    return out;
+    return tray::SortedHostIcons(icons_);
 }
 
 std::vector<std::wstring> TrayHost::Flashing() const
 {
     std::lock_guard g(mutex_);
-    std::vector<std::wstring> out;
-    const ULONGLONG now = GetTickCount64();
-    for (const auto& [key, icon] : icons_)
-        if (icon.flash.until > now && !icon.exe.empty())
-            out.push_back(icon.exe);
-    return out;
+    return tray::CollectFlashingExes(icons_, GetTickCount64());
 }
 
 std::vector<FlashingTrayIcon> TrayHost::FlashingIcons() const
 {
     std::lock_guard g(mutex_);
-    std::vector<FlashingTrayIcon> out;
-    const ULONGLONG now = GetTickCount64();
-    for (const auto& [key, icon] : icons_)
-        if (icon.flash.until > now && (!icon.exe.empty() || icon.pid != 0))
-            out.push_back({key, icon.exe, icon.tip, icon.pid, icon.hwnd});
-    return out;
+    return tray::CollectFlashingIcons(icons_, GetTickCount64());
 }
 
 void TrayHost::Hover(const std::wstring& key, POINT at, RECT cell)
@@ -747,7 +780,7 @@ HostSendStatus TrayHost::Send(const std::wstring& key, tray::HostAction action, 
     }
     const HostSendStatus status = sentCount == 0 ? HostSendStatus::NotSent : sentCount == seq.size() ? HostSendStatus::Sent : HostSendStatus::Partial;
     if (click)
-        Log(L"tray host: %s on %s v%u -> %s", Name(action), key.c_str(), version,
+        Log(L"tray host: %s on %s v%u -> %s", tray::TrayActionName(action), key.c_str(), version,
             status == HostSendStatus::Sent    ? L"sent" :
             status == HostSendStatus::Partial ? L"partial" :
                                                 L"refused");

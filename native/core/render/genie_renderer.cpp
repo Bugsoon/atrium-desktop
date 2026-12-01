@@ -312,8 +312,11 @@ ID3D11ShaderResourceView* GenieRenderer::LookupOrUploadTexture(uint64_t pictureI
 
 void GenieRenderer::PruneUnusedTextures(const GenieSceneSnapshot& scene)
 {
-    std::erase_if(textures_,
-                  [&](const auto& kv) { return std::ranges::none_of(scene.flights, [&](const GenieFlightDraw& f) { return f.pictureId == kv.first; }); });
+    const auto uses = [&](uint64_t id) {
+        const auto same = [id](const GenieFlightDraw& f) { return f.pictureId == id; };
+        return std::ranges::any_of(scene.flights, same) || std::ranges::any_of(scene.primes, same);
+    };
+    std::erase_if(textures_, [&](const auto& kv) { return !uses(kv.first); });
 }
 
 void GenieRenderer::PruneFlightTracking(const GenieSceneSnapshot& scene)
@@ -341,10 +344,48 @@ GenieRenderer::RenderResult GenieRenderer::RenderIdle(const GenieSceneSnapshot& 
         presentedCutouts_ = {};
         idleSinceMs_ = nowMs;
     }
+    if (idleSinceMs_ <= 0.0)
+        idleSinceMs_ = nowMs;
     if ((swap_ || !textures_.empty()) &&
         (!scene.overlayHwnd || !IsWindow(scene.overlayHwnd) || (idleSinceMs_ > 0.0 && (nowMs - idleSinceMs_) >= kIdleReleaseMs))) {
         ReleaseSurfaceResources();
     }
+    return {RenderStatus::Ok, false};
+}
+
+GenieRenderer::RenderResult GenieRenderer::RenderPrime(const GenieSceneSnapshot& scene)
+{
+    reportedFirstFrames_.clear();
+    reportedPourDone_.clear();
+    idleSinceMs_ = 0.0;
+    const int width = static_cast<int>(scene.overlayBounds.right - scene.overlayBounds.left);
+    const int height = static_cast<int>(scene.overlayBounds.bottom - scene.overlayBounds.top);
+    if (scene.seq == presentedSeq_ || !scene.overlayHwnd || !IsWindow(scene.overlayHwnd) || width <= 0 || height <= 0)
+        return {RenderStatus::Ok, false};
+    if (!EnsurePipeline())
+        return {IsDeviceRemoved(S_OK) ? RenderStatus::DeviceLost : RenderStatus::Ok, false};
+    bool surfaceLost = false;
+    if (!EnsureSurface(scene.overlayHwnd, width, height, surfaceLost))
+        return {surfaceLost ? RenderStatus::DeviceLost : RenderStatus::Ok, false};
+    PruneUnusedTextures(scene);
+    for (const GenieFlightDraw& p : scene.primes)
+        if (p.image && !p.image->Empty() && !LookupOrUploadTexture(p.pictureId, *p.image) && IsDeviceRemoved(S_OK))
+            return {RenderStatus::DeviceLost, false};
+    // An empty frame now, so the first real one is a plain present into a swap chain already composed.
+    const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    gpu_.context->ClearRenderTargetView(rtv_.get(), clear);
+    HRESULT hr = swap_->Present(0, 0);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->Commit();
+    if (FAILED(hr)) {
+        if (IsDeviceRemoved(hr))
+            return {RenderStatus::DeviceLost, false};
+        ReleaseSurfaceResources();
+        return {RenderStatus::Ok, false};
+    }
+    hasPresentedNonEmpty_ = false;
+    presentedSeq_ = scene.seq;
+    presentedCutouts_ = {};
     return {RenderStatus::Ok, false};
 }
 
@@ -494,7 +535,7 @@ GenieRenderer::RenderResult GenieRenderer::Render(const GenieSceneSnapshot& scen
                                                   std::span<const RECT> extraCutouts)
 {
     if (scene.flights.empty())
-        return RenderIdle(scene, nowMs);
+        return scene.primes.empty() ? RenderIdle(scene, nowMs) : RenderPrime(scene);
 
     idleSinceMs_ = 0.0;
     PruneFlightTracking(scene);

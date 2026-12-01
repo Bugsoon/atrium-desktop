@@ -20,6 +20,17 @@ namespace {
 
 DesktopWidgets* g_widgets = nullptr; // the WinEvent hook's way back
 
+HWND CreateLayerHelper(HINSTANCE instance, DWORD exStyle, const wchar_t* title)
+{
+    constexpr wchar_t kClass[] = L"AtriumWidgetsLayerHelper";
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = instance;
+    wc.lpszClassName = kClass;
+    RegisterClassExW(&wc);
+    return CreateWindowExW(exStyle, kClass, title, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+}
+
 } // namespace
 
 DesktopWidgets::DesktopWidgets(HINSTANCE instance)
@@ -33,12 +44,16 @@ DesktopWidgets::DesktopWidgets(HINSTANCE instance)
           // A hidden top-level window: timers, display changes, the menu's owner.
           return CreateWindowExW(WS_EX_TOOLWINDOW, kHostClass, L"Atrium Widgets", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
       }()),
+      zSentinel_(CreateLayerHelper(instance, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"Atrium Z Sentinel")),
+      topmostFloor_(CreateLayerHelper(instance, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"Atrium Topmost Floor")),
       weather_(std::make_unique<WeatherSource>(host_, WM_WIDGET_WEATHER)),
       bluetooth_(std::make_unique<BluetoothBatteries>(host_, WM_WIDGET_BLUETOOTH)),
       network_(std::make_unique<NetworkMonitor>())
 {
     g_widgets = this;
     SetWindowLongPtrW(host_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    PinSentinelBottom();
+    ParkTopmostFloor();
     world_.city = LocalCity();
     world_.lunar = &lunar_;
     world_.weather = weather_->Latest(); // the last one, until the first fetch
@@ -80,6 +95,10 @@ DesktopWidgets::~DesktopWidgets()
     if (photoWorker_.joinable())
         photoWorker_.join();
     StopFileWorker();
+    if (zSentinel_)
+        DestroyWindow(zSentinel_);
+    if (topmostFloor_)
+        DestroyWindow(topmostFloor_);
     if (host_)
         DestroyWindow(host_);
     if (oleReady_) {
@@ -101,6 +120,9 @@ void DesktopWidgets::SetEnabled(bool on)
         Load();
         MigrateLegacyManagedBoxes();
         RestoreStashedBoxesFromDesktop();
+        PinSentinelBottom();
+        SetTimer(host_, kTickTimer, 1000, nullptr);
+        SetTimer(host_, kSafetyTimer, kSafetyNormalMs, nullptr);
         Build();
         const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnWinEvent, 0, 0, flags);
@@ -109,8 +131,6 @@ void DesktopWidgets::SetEnabled(bool on)
         // after it did (WinUI), must also send raised widgets back down.
         showHook_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, OnWinEvent, 0, 0, flags);
         uncloakHook_ = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, OnWinEvent, 0, 0, flags);
-        SetTimer(host_, kTickTimer, 1000, nullptr);
-        SetTimer(host_, kSafetyTimer, 3000, nullptr);
         Restack();
         Log(L"widgets: on (%zu)", widgets_.size());
     } else {
@@ -119,6 +139,10 @@ void DesktopWidgets::SetEnabled(bool on)
                 UnhookWinEvent(std::exchange(*h, nullptr));
         KillTimer(host_, kTickTimer);
         KillTimer(host_, kSafetyTimer);
+        KillTimer(host_, kRestackFollowupTimer);
+        wasShowDesktop_ = false;
+        restackPosted_ = false;
+        restackFollowupStage_ = 0;
         weather_->SetActive(false);
         bluetooth_->SetActive(false);
         network_->SetActive(false);
@@ -134,6 +158,7 @@ void DesktopWidgets::SetEnabled(bool on)
         if (!skipStashOnExit_)
             StashManagedBoxesToDesktop();
         Clear();
+        ParkTopmostFloor();
         Log(L"widgets: off");
     }
 }
@@ -154,8 +179,15 @@ void DesktopWidgets::SetMonitor(HMONITOR monitor, bool refresh)
 
 void DesktopWidgets::OnShellRestart()
 {
-    wasShowDesktop_ = false;
+    PinSentinelBottom();
+    if (!enabled_)
+        return;
+    if (wasShowDesktop_) {
+        wasShowDesktop_ = false;
+        SetTimer(host_, kSafetyTimer, kSafetyNormalMs, nullptr);
+    }
     Restack();
+    ScheduleRestackFollowup();
 }
 
 void DesktopWidgets::SetStatus(const SystemStatus& status)
@@ -175,6 +207,17 @@ void DesktopWidgets::SetOnRight(bool onRight)
     if (enabled_)
         for (auto& w : widgets_)
             Place(*w, true);
+}
+
+void DesktopWidgets::SetStageSide(int side)
+{
+    if (side == stageSide_)
+        return;
+    stageSide_ = side;
+    if (enabled_)
+        for (auto& w : widgets_)
+            if (!IsEdgeDrawer(*w))
+                Place(*w, true);
 }
 
 void DesktopWidgets::SetBarEdge(BarEdge edge) { SetBarMetrics(barVisible_, edge, barRectPx_, baseBarWidthPx_); }
@@ -382,7 +425,7 @@ bool DesktopWidgets::IsOurs(HWND h) const
 
 // ---- the layer -----------------------------------------------------------------
 
-void CALLBACK DesktopWidgets::OnWinEvent(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG child, DWORD, DWORD)
+void CALLBACK DesktopWidgets::OnWinEvent(HWINEVENTHOOK, DWORD event, HWND h, LONG obj, LONG child, DWORD, DWORD)
 {
     if (!g_widgets || obj != OBJID_WINDOW || child != CHILDID_SELF || !h || GetAncestor(h, GA_ROOT) != h)
         return;
@@ -390,20 +433,45 @@ void CALLBACK DesktopWidgets::OnWinEvent(HWINEVENTHOOK, DWORD, HWND h, LONG obj,
         g_widgets->restackPosted_ = true; // a burst of events, one restack right after it
         PostMessageW(g_widgets->host_, WM_WIDGET_RESTACK, 0, 0);
     }
+    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND)
+        g_widgets->ScheduleRestackFollowup();
 }
 
-void DesktopWidgets::LogRestackAnomaly(const WidgetStackPlan& plan, HWND fg, DWORD swpErr)
+void DesktopWidgets::PinSentinelBottom()
+{
+    if (zSentinel_)
+        SetWindowPos(zSentinel_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER);
+}
+
+void DesktopWidgets::ParkTopmostFloor()
+{
+    if (topmostFloor_ && (GetWindowLongPtrW(topmostFloor_, GWL_EXSTYLE) & WS_EX_TOPMOST))
+        SetWindowPos(topmostFloor_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER);
+}
+
+void DesktopWidgets::ScheduleRestackFollowup()
+{
+    restackFollowupStage_ = 1;
+    SetTimer(host_, kRestackFollowupTimer, kFollowupFirstMs, nullptr);
+}
+
+void DesktopWidgets::LogRestackAnomaly(const WidgetStackPlan& plan, HWND fg, DWORD swpErr, bool transition, bool restoredVisibility)
 {
     const std::wstring fgCls = fg ? WindowClassOf(fg) : L"(none)", hostCls = plan.desktopClass.empty() ? L"(none)" : plan.desktopClass,
                        lowCls = plan.lowestClass.empty() ? L"(none)" : plan.lowestClass;
-    const std::wstring sig = std::to_wstring(plan.showDesktop) + L"|" + hostCls + L"|" + lowCls + L"|" + fgCls + L"|" + std::to_wstring(swpErr);
+    const std::wstring sig = std::to_wstring(plan.showDesktop) + L"|" + std::to_wstring(plan.desktopRaised) + L"|" + std::to_wstring(plan.topmostFloor) + L"|" +
+                             std::to_wstring(restoredVisibility) + L"|" + std::to_wstring(plan.topmostAnchors.size()) + L"|" + hostCls + L"|" + lowCls + L"|" +
+                             fgCls + L"|" + std::to_wstring(swpErr);
     const ULONGLONG now = GetTickCount64();
-    if (sig == lastRestackSig_ && now - lastRestackLog_ < 30000)
+    if (!transition && sig == lastRestackSig_ && now - lastRestackLog_ < 30000)
         return;
     lastRestackSig_ = sig;
     lastRestackLog_ = now;
-    const wchar_t* kind = plan.showDesktop ? L"show-desktop" : L"swp-failed";
-    Log(L"widgets: restack %s (host=%s, lowest=%s, fg=%s, err=%lu)", kind, hostCls.c_str(), lowCls.c_str(), fgCls.c_str(), swpErr);
+    const wchar_t* kind = swpErr != 0 ?
+                              L"swp-failed" :
+                              (restoredVisibility && !plan.showDesktop ? L"visibility-restored" : (plan.showDesktop ? L"show-desktop" : L"show-desktop-exit"));
+    Log(L"widgets: restack %s (host=%s, lowest=%s, fg=%s, raised=%d, topmost=%d, restored=%d, anchors=%zu, err=%lu)", kind, hostCls.c_str(), lowCls.c_str(),
+        fgCls.c_str(), int(plan.desktopRaised), int(plan.topmostFloor), int(restoredVisibility), plan.topmostAnchors.size(), swpErr);
 }
 
 void DesktopWidgets::Restack()
@@ -416,16 +484,26 @@ void DesktopWidgets::Restack()
         GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
     std::vector<HWND> hwnds;
     for (auto& w : widgets_)
-        if (w->surface)
+        if (w->surface && w->surface->Visible())
             hwnds.push_back(w->surface->Hwnd());
+    if (hwnds.empty()) {
+        zMoving_ = false;
+        return;
+    }
     HWND fg = GetForegroundWindow();
-    const WidgetStackPlan plan =
-        ComputeWidgetStackPlan(CollectStackSnapshot(hwnds), mi.rcMonitor, fg ? GetAncestor(fg, GA_ROOT) : nullptr, fg && IsOurs(fg), wasShowDesktop_);
+    const WidgetStackPlan plan = ComputeWidgetStackPlan(CollectStackSnapshot(hwnds, zSentinel_), mi.rcMonitor, fg ? GetAncestor(fg, GA_ROOT) : nullptr,
+                                                        fg && IsOurs(fg), wasShowDesktop_);
+    const bool transition = plan.showDesktop != wasShowDesktop_;
     wasShowDesktop_ = plan.showDesktop;
+    if (transition)
+        SetTimer(host_, kSafetyTimer, plan.showDesktop ? kSafetyShowDesktopMs : kSafetyNormalMs, nullptr);
     DWORD swpErr = 0;
-    ApplyWidgetZOrder(hwnds, plan, swpErr);
-    if (plan.showDesktop || swpErr != 0)
-        LogRestackAnomaly(plan, fg, swpErr);
+    bool restoredVisibility = false;
+    ApplyWidgetZOrder(hwnds, plan, topmostFloor_, swpErr, &restoredVisibility);
+    if (transition || plan.showDesktop || swpErr != 0 || restoredVisibility)
+        LogRestackAnomaly(plan, fg, swpErr, transition, restoredVisibility);
+    if (!plan.desktopRaised)
+        PinSentinelBottom();
     zMoving_ = false;
 }
 
@@ -464,6 +542,16 @@ void DesktopWidgets::OnHostTimer(WPARAM timerId)
     switch (timerId) {
     case kTickTimer: Tick(); break;
     case kSafetyTimer: Restack(); break;
+    case kRestackFollowupTimer:
+        if (restackFollowupStage_ == 1) {
+            restackFollowupStage_ = 2;
+            SetTimer(host_, kRestackFollowupTimer, kFollowupSecondMs, nullptr);
+        } else {
+            KillTimer(host_, kRestackFollowupTimer);
+            restackFollowupStage_ = 0;
+        }
+        Restack();
+        break;
     case kGlideTimer: Glide(); break;
     case kSaveTimer:
         KillTimer(host_, kSaveTimer);

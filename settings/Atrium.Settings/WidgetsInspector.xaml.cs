@@ -12,7 +12,6 @@ public sealed partial class WidgetsInspector : UserControl
     private Action? _onSideChanged;
     private Action? _onMaterialChanged;
     private Action? _onChanged;
-    private bool _settingSide;
 
     public WidgetsInspector()
     {
@@ -45,13 +44,6 @@ public sealed partial class WidgetsInspector : UserControl
         (s.WidgetMaterial switch { "dusk" => MaterialDusk, "color" => MaterialColor, _ => MaterialGlass }).IsChecked = true;
     }
 
-    internal void SetSide(bool isRight)
-    {
-        _settingSide = true;
-        (isRight ? WidgetsRight : WidgetsLeft).IsChecked = true;
-        _settingSide = false;
-    }
-
     private void OnWidgetsToggled(object sender, RoutedEventArgs e)
     {
         if (_settings != null && _isLoading?.Invoke() == false)
@@ -61,7 +53,7 @@ public sealed partial class WidgetsInspector : UserControl
 
     private void OnWidgetAlignmentChecked(object sender, RoutedEventArgs e)
     {
-        if (_settingSide || _isLoading?.Invoke() != false || _settings == null || sender is not RadioButton { Tag: string tag }) return;
+        if (_isLoading?.Invoke() != false || _settings == null || sender is not RadioButton { Tag: string tag }) return;
         _settings().WidgetsOnRight = tag == "right";
         _onSideChanged?.Invoke();
     }

@@ -2,6 +2,7 @@
 
 #include "log.h"
 #include "settings.h"
+#include "shell/pipe_io.h"
 #include "shell/shell_launch.h"
 #include "win32_path.h"
 
@@ -21,31 +22,13 @@ constexpr DWORD kFastCmdTimeoutMs = 500;
 constexpr DWORD kQuitCmdTimeoutMs = 300;
 constexpr DWORD kMonitorIntervalMs = 1000;
 
-HostIcon ConvertDtoToHostIcon(const AgentTrayIconDto& dto, const std::shared_ptr<const IconImage>& cachedImage)
+void SignalActiveEvtPipeCancel(std::mutex& mutex, HANDLE& pipe, HANDLE& cancelEvent)
 {
-    HostIcon icon;
-    icon.key = dto.key, icon.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(dto.hwnd)), icon.uid = dto.uid;
-    icon.callback = dto.callback, icon.version = dto.version, icon.showTip = dto.showTip, icon.tip = dto.tip;
-    icon.exe = dto.exe, icon.pid = dto.pid, icon.imageVersion = dto.imageVersion, icon.hidden = dto.hidden, icon.added = dto.added;
-    if (dto.width > 0 && dto.height > 0 && !dto.pixels.empty())
-        icon.image = std::make_shared<const IconImage>(dto.width, dto.height, dto.pixels);
-    else if (dto.imageVersion != 0)
-        icon.image = cachedImage;
-    return icon;
-}
-
-FILETIME ComputeSpawnFloor()
-{
-    FILETIME spawnFloor{};
-    GetSystemTimeAsFileTime(&spawnFloor);
-    ULARGE_INTEGER floorTicks{};
-    floorTicks.LowPart = spawnFloor.dwLowDateTime;
-    floorTicks.HighPart = spawnFloor.dwHighDateTime;
-    constexpr ULONGLONG kSpawnFloorSlack100Ns = 1'000'000ULL;
-    floorTicks.QuadPart = (floorTicks.QuadPart > kSpawnFloorSlack100Ns) ? (floorTicks.QuadPart - kSpawnFloorSlack100Ns) : 0;
-    spawnFloor.dwLowDateTime = floorTicks.LowPart;
-    spawnFloor.dwHighDateTime = floorTicks.HighPart;
-    return spawnFloor;
+    std::lock_guard evtLock(mutex);
+    if (cancelEvent)
+        SetEvent(cancelEvent);
+    if (pipe != INVALID_HANDLE_VALUE)
+        CancelIoEx(pipe, nullptr);
 }
 
 bool LaunchAgentProcessHandle(const DesktopAgentClientOptions& options, const std::wstring& exePath, const std::wstring& params, winrt::handle& handleOut,
@@ -110,13 +93,7 @@ void DesktopAgentClient::Shutdown()
     }
     if (quitEvent_)
         SetEvent(quitEvent_);
-    {
-        std::lock_guard evtLock(activeEvtPipeMutex_);
-        if (activeEvtCancelEvent_)
-            SetEvent(activeEvtCancelEvent_);
-        if (activeEvtPipe_ != INVALID_HANDLE_VALUE)
-            CancelIoEx(activeEvtPipe_, nullptr);
-    }
+    SignalActiveEvtPipeCancel(activeEvtPipeMutex_, activeEvtPipe_, activeEvtCancelEvent_);
     if (supervisorThread_.joinable())
         supervisorThread_.join();
     if (evtThread_.joinable())
@@ -125,10 +102,8 @@ void DesktopAgentClient::Shutdown()
         std::lock_guard lock(cmdPipeMutex_);
         CloseCmdPipeLocked();
     }
-    if (quitEvent_) {
-        CloseHandle(quitEvent_);
-        quitEvent_ = nullptr;
-    }
+    if (quitEvent_)
+        CloseHandle(quitEvent_), quitEvent_ = nullptr;
 }
 
 bool DesktopAgentClient::Hosting() const
@@ -168,10 +143,9 @@ std::vector<std::wstring> DesktopAgentClient::Flashing() const
 {
     std::lock_guard lock(stateMutex_);
     std::vector<std::wstring> out;
-    for (const auto& entry : icons_) {
+    for (const auto& entry : icons_)
         if (entry.flashing && !entry.icon.exe.empty())
             out.push_back(entry.icon.exe);
-    }
     return out;
 }
 
@@ -179,10 +153,9 @@ std::vector<FlashingTrayIcon> DesktopAgentClient::FlashingIcons() const
 {
     std::lock_guard lock(stateMutex_);
     std::vector<FlashingTrayIcon> out;
-    for (const auto& entry : icons_) {
+    for (const auto& entry : icons_)
         if (entry.flashing && (!entry.icon.exe.empty() || entry.icon.pid != 0))
             out.push_back({entry.icon.key, entry.icon.exe, entry.icon.tip, entry.icon.pid, entry.icon.hwnd});
-    }
     return out;
 }
 
@@ -215,24 +188,15 @@ HostSendStatus DesktopAgentClient::Send(const std::wstring& key, tray::HostActio
         *higherIntegrityOut = false;
     if (key.empty() || agentPid_.load() == 0)
         return HostSendStatus::NotSent;
-    AgentCommandMessage cmd;
-    cmd.type = AgentCommandType::TraySend;
-    cmd.opId = nextOpId_.fetch_add(1);
-    cmd.key = key;
-    cmd.action = action;
-    cmd.at = at;
-    cmd.cell = cell;
+    AgentCommandMessage cmd{AgentCommandType::TraySend, nextOpId_.fetch_add(1), false, {}, key, action, at, cell};
     AgentCommandReply reply;
     const SendCommandOutcome outcome = SendCommand(cmd, &reply, kCmdTimeoutMs);
     if (outcome == SendCommandOutcome::RejectedBeforeWrite)
         return HostSendStatus::NotSent;
     if (outcome == SendCommandOutcome::FailedOrTimedOutAfterWrite)
         return HostSendStatus::Unknown;
-    if (!reply.ok) {
-        if (reply.error == L"tray_host_disabled" || reply.error == L"invalid_command")
-            return HostSendStatus::NotSent;
-        return HostSendStatus::Unknown;
-    }
+    if (!reply.ok)
+        return (reply.error == L"tray_host_disabled" || reply.error == L"invalid_command") ? HostSendStatus::NotSent : HostSendStatus::Unknown;
     if (higherIntegrityOut)
         *higherIntegrityOut = reply.higherIntegrity;
     return reply.sendStatus;
@@ -242,11 +206,7 @@ void DesktopAgentClient::Hover(const std::wstring& key, POINT at, RECT cell)
 {
     if (agentPid_.load() == 0)
         return;
-    AgentCommandMessage cmd;
-    cmd.type = AgentCommandType::TrayHover;
-    cmd.key = key;
-    cmd.at = at;
-    cmd.cell = cell;
+    AgentCommandMessage cmd{AgentCommandType::TrayHover, 0, false, {}, key, tray::HostAction::Left, at, cell};
     SendCommand(cmd, nullptr, kFastCmdTimeoutMs);
 }
 
@@ -441,17 +401,26 @@ DesktopAgentClient::SendCommandOutcome DesktopAgentClient::SendCommand(const Age
 void DesktopAgentClient::EvtServerLoop()
 {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    HANDLE pipe = INVALID_HANDLE_VALUE;
     while (WaitForSingleObject(quitEvent_, 0) == WAIT_TIMEOUT) {
-        HANDLE pipe = CreateSameUserNamedPipeServer(evtPipeName_);
         if (pipe == INVALID_HANDLE_VALUE) {
-            Log(L"desktop agent client: CreateSameUserNamedPipeServer failed (%lu)", GetLastError());
-            evtReady_ = false;
-            break;
+            pipe = CreateSameUserNamedPipeServer(evtPipeName_);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                Log(L"desktop agent client: CreateSameUserNamedPipeServer failed (%lu)", GetLastError());
+                evtReady_ = false;
+                break;
+            }
         }
         evtReady_ = true;
-        ServeEvtPipe(pipe);
-        CloseHandle(pipe);
+        if (!ServeEvtPipe(pipe)) {
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+            if (WaitForSingleObject(quitEvent_, 100) != WAIT_TIMEOUT)
+                break;
+        }
     }
+    if (pipe != INVALID_HANDLE_VALUE)
+        CloseHandle(pipe);
     evtReady_ = false;
     winrt::uninit_apartment();
 }
@@ -486,52 +455,84 @@ bool DesktopAgentClient::VerifyEvtPeer(HANDLE pipe, uint64_t& verifiedEpochOut)
     return activeAgentPid_ == expectedPid && activeAgentEpoch_ == verifiedEpochOut;
 }
 
-void DesktopAgentClient::ServeEvtPipe(HANDLE pipe)
+bool DesktopAgentClient::ServeEvtPipe(HANDLE pipe)
 {
     const winrt::handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, connCancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     if (!event || !connCancel)
-        return;
+        return false;
     OVERLAPPED ov{};
     ov.hEvent = event.get();
-    if (!ConnectNamedPipeOverlapped(pipe, ov, quitEvent_))
-        return;
+    auto logEvtError = [this](const wchar_t* detail, unsigned long long value) {
+        uint64_t suppressed = 0;
+        if (evtLogGate_.Allow(GetTickCount64(), suppressed))
+            Log(L"desktop agent client: Evt %ls=%llu (suppressed=%llu)", detail, value, static_cast<unsigned long long>(suppressed));
+    };
+    DWORD connErr = 0;
+    const PipeConnectResult conn = ConnectPipeOverlapped(pipe, ov, quitEvent_, &connErr);
+    if (conn == PipeConnectResult::ClientClosedEarly || conn == PipeConnectResult::Cancelled)
+        return true;
+    if (conn == PipeConnectResult::Error)
+        return logEvtError(L"connect failed err", connErr), false;
+    PipeDisconnectGuard disconnectGuard(pipe);
     {
         std::lock_guard pipeLock(activeEvtPipeMutex_);
         if (shutdownCalled_.load() || (quitEvent_ && WaitForSingleObject(quitEvent_, 0) != WAIT_TIMEOUT))
-            return;
+            return true;
         activeEvtPipe_ = pipe, activeEvtCancelEvent_ = connCancel.get();
     }
+    struct ActiveEvtPipeGuard {
+        ActiveEvtPipeGuard(std::mutex& m, HANDLE& ap, HANDLE& ac, HANDLE p) : mutex(m), activePipe(ap), activeCancel(ac), pipe(p) {}
+        ActiveEvtPipeGuard(const ActiveEvtPipeGuard&) = delete;
+        ActiveEvtPipeGuard& operator=(const ActiveEvtPipeGuard&) = delete;
+        ~ActiveEvtPipeGuard()
+        {
+            std::lock_guard lock(mutex);
+            if (activePipe == pipe)
+                activePipe = INVALID_HANDLE_VALUE, activeCancel = nullptr;
+        }
+        std::mutex& mutex;
+        HANDLE& activePipe;
+        HANDLE& activeCancel;
+        HANDLE pipe;
+    } activeGuard{activeEvtPipeMutex_, activeEvtPipe_, activeEvtCancelEvent_, pipe};
     bool verified = false;
     uint64_t verifiedEpoch = 0;
     while (WaitForSingleObject(connCancel.get(), 0) == WAIT_TIMEOUT && WaitForSingleObject(quitEvent_, 0) == WAIT_TIMEOUT) {
         std::string raw;
         bool disconnected = false;
-        if (!ReadPipeMessageOverlapped(pipe, ov, connCancel.get(), raw, disconnected))
+        DWORD ioErr = 0;
+        if (!ReadPipeMessageOverlapped(pipe, ov, connCancel.get(), raw, disconnected, &ioErr)) {
+            if (!disconnected && !shutdownCalled_.load() && WaitForSingleObject(connCancel.get(), 0) == WAIT_TIMEOUT &&
+                WaitForSingleObject(quitEvent_, 0) == WAIT_TIMEOUT)
+                logEvtError(L"read failed err", ioErr);
             break;
+        }
         if (!verified) {
             if (!VerifyEvtPeer(pipe, verifiedEpoch))
                 break;
             verified = true;
         }
         AgentEventMessage evt;
-        if (!ValidateAndParseAgentEvent(raw, evt)) {
-            if (!WritePipeMessageOverlapped(pipe, ov, connCancel.get(), SerializeAgentEventReply(AgentEventReply{false, false, {}, L"invalid_event"})))
+        AgentEventReply reply{false, false, {}, L"invalid_event"};
+        const bool validEvt = ValidateAndParseAgentEvent(raw, evt);
+        if (!validEvt) {
+            logEvtError(L"invalid_event bytes", raw.size());
+        } else {
+            if (options_.onBeforeHandleEventForTest)
+                options_.onBeforeHandleEventForTest();
+            bool epochValid = true;
+            reply = HandleEvent(evt, verifiedEpoch, epochValid);
+            if (!epochValid) {
+                logEvtError(L"epoch invalid type", static_cast<unsigned long long>(evt.type));
                 break;
-            continue;
+            }
         }
-        if (options_.onBeforeHandleEventForTest)
-            options_.onBeforeHandleEventForTest();
-        bool epochValid = true;
-        const AgentEventReply reply = HandleEvent(evt, verifiedEpoch, epochValid);
-        if (!epochValid || !WritePipeMessageOverlapped(pipe, ov, connCancel.get(), SerializeAgentEventReply(reply)))
+        if (!WritePipeMessageOverlapped(pipe, ov, connCancel.get(), SerializeAgentEventReply(reply), &ioErr)) {
+            logEvtError(L"write reply failed err", ioErr);
             break;
+        }
     }
-    {
-        std::lock_guard pipeLock(activeEvtPipeMutex_);
-        if (activeEvtPipe_ == pipe)
-            activeEvtPipe_ = INVALID_HANDLE_VALUE, activeEvtCancelEvent_ = nullptr;
-    }
-    DisconnectNamedPipe(pipe);
+    return true;
 }
 
 bool DesktopAgentClient::ApplyTraySnapshot(const AgentTraySnapshot& snapshot, uint64_t verifiedEpoch, bool& yieldChangedOut)
@@ -722,13 +723,7 @@ void DesktopAgentClient::ClearAgentStateOnExit()
         seenDropOps_.Clear();
         hadHostedState = !icons_.empty() || yielded_;
         icons_.clear(), imageCache_.clear(), yielded_ = false, yieldReason_ = TrayHostYieldReason::None;
-        {
-            std::lock_guard evtLock(activeEvtPipeMutex_);
-            if (activeEvtCancelEvent_)
-                SetEvent(activeEvtCancelEvent_);
-            if (activeEvtPipe_ != INVALID_HANDLE_VALUE)
-                CancelIoEx(activeEvtPipe_, nullptr);
-        }
+        SignalActiveEvtPipeCancel(activeEvtPipeMutex_, activeEvtPipe_, activeEvtCancelEvent_);
     }
     {
         std::unique_lock drainLock(epochActionMutex_);

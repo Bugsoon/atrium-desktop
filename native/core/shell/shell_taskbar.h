@@ -77,6 +77,40 @@ inline bool ShellResponsive(HWND shell, UINT timeoutMs = 500, bool honorCooldown
     return ok;
 }
 
+// An empty window region: how Atrium hides a taskbar in the clear mode (hideTaskbarKeepWindow). No other program
+// leaves a taskbar with one (a taskbar mod's own region has an area).
+inline bool IsCleared(HWND w)
+{
+    RECT box{};
+    return GetWindowRgnBox(w, &box) == NULLREGION;
+}
+
+inline void ShowTaskbar(HWND w)
+{
+    if (IsCleared(w) && WindowResponsive(w, 150))
+        SetWindowRgn(w, nullptr, TRUE);
+    ShowWindowAsync(w, SW_SHOWNA);
+}
+
+inline void ShowTaskbars()
+{
+    // Also used by the exception filter and the guard: enumerate without allocating.
+    if (HWND w = ShellTaskbar())
+        ShowTaskbar(w);
+    for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr;)
+        ShowTaskbar(w);
+}
+
+inline void ClearTaskbar(HWND w)
+{
+    if (IsCleared(w) || !WindowResponsive(w, 150)) // SetWindowRgn waits for the window's thread
+        return;
+    if (HRGN none = CreateRectRgn(0, 0, 0, 0); none && !SetWindowRgn(w, none, TRUE))
+        DeleteObject(none); // owned by the window only on success
+    if (!IsWindowVisible(w))
+        ShowWindowAsync(w, SW_SHOWNA);
+}
+
 // ABM_GETSTATE/ABM_SETSTATE always go via SendMessageTimeoutW(WM_COPYDATA) in AppBarMessage32 (bounded timeout, works
 // whether TrayHost is first or not). Other AppBar calls step TrayHost behind Explorer's taskbar when first.
 inline bool TryAppBarMessage(DWORD message, APPBARDATA& abd, UINT_PTR& out, UINT timeoutMs = 1500, UINT sendFlags = SMTO_ABORTIFHUNG, bool honorCooldown = true)

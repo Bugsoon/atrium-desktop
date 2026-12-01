@@ -138,8 +138,12 @@ void HandleWinKeyMessage(WPARAM w)
     } else if (const RECT r = bar->BarRect(); GameInFront(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)) && bar->RevealOverGame()) {
         Log(L"winkey: the bar over a game");
     } else {
-        g_app.activeBar = bar;
         HWND fg = GetForegroundWindow();
+        if (IsSystemStartMenuWindow(fg)) {
+            Log(L"winkey: system start menu is foreground; not opening Atrium start");
+            return;
+        }
+        g_app.activeBar = bar;
         {
             ForegroundAttach attach(fg);
             if (g_app.displaySettings.startWithBar)
@@ -152,6 +156,12 @@ void HandleWinKeyMessage(WPARAM w)
     }
 }
 
+NoticeSourceSettings CurrentNoticeSourceSettings()
+{
+    const Settings& s = g_app.displaySettings;
+    return {g_app.barOn.value_or(true), s.notifyListener, s.notifyWeChat, s.notifyQQ, s.notifyFeishu, s.notifyWeCom, s.notifyDingTalk};
+}
+
 void HandleNoticeMessage(LPARAM l)
 {
     if (auto n = TakePosted<Notice>(l)) {
@@ -161,12 +171,11 @@ void HandleNoticeMessage(LPARAM l)
             return;
         }
         const Messenger messenger = MessengerOfNotice(n->source, n->app, n->appId);
-        bool on = n->source == L"atrium" ? g_app.barOn.value_or(true) :
-                  n->source == L"wechat" ? bool(g_app.wechat) :
-                  n->source == L"feishu" ? bool(g_app.feishu) :
-                                           bool(g_app.listener);
-        on = on && (messenger != Messenger::None ? MessengerOn(messenger) : n->source != L"windows" || g_app.displaySettings.notifyListener);
-        if (g_app.notes && on) {
+        const bool sourceActive = n->source == L"wechat"  ? bool(g_app.wechat) :
+                                  n->source == L"feishu"  ? bool(g_app.feishu) :
+                                  n->source == L"windows" ? bool(g_app.listener) :
+                                                            true;
+        if (g_app.notes && sourceActive && NoticeSourceEnabled(n->source, messenger, CurrentNoticeSourceSettings())) {
             if (n->source == L"wechat" && n->unread && (n->title != Tr(L"New message") || !n->body.empty()))
                 g_app.notes->Post(Notice{.source = L"wechat", .title = Tr(L"New message"), .unread = false, .pid = n->pid});
             g_app.notes->Post(*n);
@@ -435,18 +444,7 @@ void HandleDestroyMessage()
 
 // The chat apps' own switches (Settings ▸ Notifications ▸ Sources); other apps' Windows
 // notifications follow notifyListener.
-bool MessengerOn(Messenger m)
-{
-    const Settings& s = g_app.displaySettings;
-    switch (m) {
-    case Messenger::WeChat: return s.notifyWeChat;
-    case Messenger::QQ: return s.notifyQQ;
-    case Messenger::Feishu: return s.notifyFeishu;
-    case Messenger::WeCom: return s.notifyWeCom;
-    case Messenger::DingTalk: return s.notifyDingTalk;
-    default: return s.notifyListener;
-    }
-}
+bool MessengerOn(Messenger m) { return MessengerEnabled(m, CurrentNoticeSourceSettings()); }
 
 void MessengerFlashed(const std::wstring& program, DWORD pid, const std::wstring& hostKey)
 {

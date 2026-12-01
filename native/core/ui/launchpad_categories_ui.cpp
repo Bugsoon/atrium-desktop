@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
+#include <utility>
 
 namespace atrium {
 
@@ -19,6 +21,9 @@ constexpr float kSearchH = 34.f;
 constexpr float kPillH = 30.f;
 constexpr float kPillGap = 6.f;
 constexpr float kAddSize = 30.f;
+constexpr double kOpenMs = 300.0;
+constexpr double kCatRevealMs = 200.0;
+constexpr float kLabel = 12.5f, kLabelH = 18.f, kLabelGap = 8.f; // as launchpad.cpp's tiles
 
 D2D1_COLOR_F Alpha(D2D1_COLOR_F c, float a) { return D2D1::ColorF(c.r, c.g, c.b, c.a * a); }
 
@@ -139,6 +144,8 @@ void Launchpad::ShowCategory(const std::wstring& id)
     pageSpeed_ = 0.f;
     sel_ = hover_ = pressed_ = -1;
     hoverHit_ = kGlass;
+    tipText_.clear();
+    tipRect_ = {};
     hoverAnim_.clear();
     ensureCatVisible_ = true;
     gridRevealMs_ = ClockMs();
@@ -305,6 +312,8 @@ void Launchpad::OpenCategoryMenu(int catIndex, POINT screen)
     menuOpen_ = true;
     hover_ = -1;
     hoverHit_ = kGlass;
+    tipText_.clear();
+    tipRect_ = {};
     surface_.Invalidate();
 
     if (catIndex < 0) {
@@ -360,6 +369,10 @@ void Launchpad::StartCategoryEdit(InlineEdit mode, const std::wstring& catId)
     inlineEdit_ = mode;
     editCatId_ = catId;
     searchFocused_ = false;
+    hover_ = -1;
+    hoverHit_ = kGlass;
+    tipText_.clear();
+    tipRect_ = {};
     composition_.clear();
     if (mode == InlineEdit::NewCategory) {
         nameDraft_.clear();
@@ -470,7 +483,7 @@ void Launchpad::ResetDefaultCategories()
     surface_.Invalidate();
 }
 
-void Launchpad::AddAppToCategory(const std::wstring& catId, const std::wstring& appId)
+void Launchpad::AddAppToCategory(const std::wstring& catId, const std::wstring& appId, bool apply)
 {
     if (appId.empty() || appId.starts_with(L'#'))
         return;
@@ -483,6 +496,8 @@ void Launchpad::AddAppToCategory(const std::wstring& catId, const std::wstring& 
         const bool inFolder = std::ranges::any_of(cat.folders, [&](const LaunchpadFolder& f) { return std::ranges::find(f.apps, appId) != f.apps.end(); });
         if (!inFolder && std::ranges::find(cat.order, appId) == cat.order.end())
             cat.order.push_back(appId);
+        if (!apply)
+            return;
         SaveLayout(true);
         if (activeCategory_ == catId)
             Split();
@@ -491,7 +506,7 @@ void Launchpad::AddAppToCategory(const std::wstring& catId, const std::wstring& 
     }
 }
 
-void Launchpad::RemoveAppFromCategory(const std::wstring& catId, const std::wstring& appId)
+void Launchpad::RemoveAppFromCategory(const std::wstring& catId, const std::wstring& appId, bool apply)
 {
     for (LaunchpadCategory& cat : layout_.categories) {
         if (cat.id != catId)
@@ -505,6 +520,8 @@ void Launchpad::RemoveAppFromCategory(const std::wstring& catId, const std::wstr
                 std::ranges::find(cat.excluded, appId) == cat.excluded.end())
                 cat.excluded.push_back(appId);
         }
+        if (!apply)
+            return;
         SaveLayout(true);
         if (activeCategory_ == catId) {
             Split();
@@ -520,9 +537,158 @@ void Launchpad::RemoveAppFromCategory(const std::wstring& catId, const std::wstr
     }
 }
 
+bool Launchpad::ShowsAddTile() const
+{
+    return !Picking() && activeCategory_ != kAllCategoryId && ActiveCategory() && query_.empty() && openFolder_.empty() && lifted_ < 0;
+}
+
+void Launchpad::StartPicking()
+{
+    const LaunchpadCategory* cat = ActiveCategory();
+    if (!cat || closing_)
+        return;
+    if (inlineEdit_ != InlineEdit::None)
+        FinishInlineEdit(false);
+    picked_.clear();
+    pickOrder_.clear();
+    for (const CatalogApp& app : apps_)
+        if (!Hidden(app.id) && AppInLaunchpadCategory(app, StartFolderFor(app.id), *cat))
+            picked_.insert(app.id);
+    pickedBefore_ = picked_;
+    const std::wstring catId = cat->id;
+    query_.clear();
+    composition_.clear();
+    searchFocused_ = false;
+    ShowCategory(kAllCategoryId);
+    pickCategory_ = catId;
+    surface_.Invalidate();
+}
+
+void Launchpad::FinishPicking(bool commit)
+{
+    if (!Picking())
+        return;
+    const std::wstring catId = std::exchange(pickCategory_, std::wstring{});
+    if (commit) {
+        size_t added = 0, removed = 0;
+        std::set<std::wstring> done;
+        for (const std::wstring& id : pickOrder_) {
+            if (picked_.contains(id) && !pickedBefore_.contains(id) && done.insert(id).second) {
+                AddAppToCategory(catId, id, false);
+                ++added;
+            }
+        }
+        for (const std::wstring& id : pickedBefore_) {
+            if (!picked_.contains(id)) {
+                RemoveAppFromCategory(catId, id, false);
+                ++removed;
+            }
+        }
+        if (added || removed) {
+            SaveLayout(true);
+            Log(L"launchpad: %zu app(s) added to %s, %zu removed", added, catId.c_str(), removed);
+        }
+    }
+    picked_.clear();
+    pickedBefore_.clear();
+    pickOrder_.clear();
+    query_.clear();
+    composition_.clear();
+    searchFocused_ = false;
+    const bool exists = std::ranges::find(layout_.categories, catId, &LaunchpadCategory::id) != layout_.categories.end();
+    ShowCategory(exists ? catId : std::wstring(kAllCategoryId));
+}
+
+void Launchpad::TogglePicked(const std::wstring& appId)
+{
+    if (appId.empty() || appId.starts_with(L'#'))
+        return;
+    if (picked_.erase(appId) == 0) {
+        picked_.insert(appId);
+        pickOrder_.push_back(appId);
+    }
+    surface_.Invalidate();
+}
+
+// After a category's apps: a plate with a plus, "Add apps" under it.
+void Launchpad::PaintAddAppsTile(Canvas& c, const Theme& t, D2D1_RECT_F cell)
+{
+    const float icon = grid_.iconDip, block = hideLabels_ ? icon : icon + kLabelGap + kLabelH;
+    const float cx = (cell.left + cell.right) / 2, top = cell.top + (cell.bottom - cell.top - block) / 2;
+    const D2D1_RECT_F ir = D2D1::RectF(cx - icon / 2, top, cx + icon / 2, top + icon);
+    const float hv = Hover(c, kAddApps, hoverHit_ == kAddApps);
+    c.BeginGroup(1, pressed_ == kAddApps ? 0.92f : 1 + 0.03f * hv, cx, top + icon / 2);
+    c.Fill(ir, icon * 0.24f, Alpha(t.hover, 1.2f + 0.6f * hv));
+    c.Stroke(ir, icon * 0.24f, Alpha(t.text, 0.14f + 0.10f * hv), 1.f);
+    c.Glyph(L"\uE710", ir, icon * 0.34f, hv > 0.3f ? t.text : t.subtext);
+    c.EndGroup();
+    if (!hideLabels_)
+        c.Text(Tr(L"Add apps"), D2D1::RectF(cell.left + 6, ir.bottom + kLabelGap, cell.right - 6, ir.bottom + kLabelGap + kLabelH), kLabel, t.subtext,
+               DWRITE_FONT_WEIGHT_NORMAL, 1);
+}
+
+// While picking, in the category bar's row: Cancel, what is being chosen, Done.
+void Launchpad::PaintPickHeader(Canvas& c, const Theme& t)
+{
+    const float y = kSearchTop + kSearchH + 12.f;
+    auto button = [&](const wchar_t* label, float x, bool fromRight, int id, bool primary) {
+        const float bw = std::max(64.f, c.TextWidth(label, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 28.f), left = fromRight ? x - bw : x;
+        const D2D1_RECT_F r = D2D1::RectF(left, y, left + bw, y + kPillH);
+        hits_.push_back({r, id});
+        const float hv = Hover(c, id, hoverHit_ == id);
+        if (primary) {
+            c.Fill(r, 15.f, Alpha(t.accent, 0.82f + 0.18f * hv));
+            c.Text(label, r, 12.5f, D2D1::ColorF(1, 1, 1, 1), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
+        } else {
+            c.Fill(r, 15.f, Alpha(t.hover, 0.9f + 0.6f * hv));
+            c.Stroke(r, 15.f, Alpha(t.text, 0.12f + 0.10f * hv), 1.f);
+            c.Text(label, r, 12.5f, t.text, DWRITE_FONT_WEIGHT_NORMAL, 1);
+        }
+        return bw;
+    };
+    const float cancelW = button(Tr(L"Cancel"), kBarSidePad, false, kPickCancel, false);
+    const float doneW = button(Tr(L"Done"), w_ - kBarSidePad, true, kPickDone, true);
+    const auto cat = std::ranges::find(layout_.categories, pickCategory_, &LaunchpadCategory::id);
+    if (openFolder_.empty() && query_.empty() && cat != layout_.categories.end())
+        c.Text(TrFormat(L"Choose apps for %s", CategoryTitle(*cat).c_str()),
+               D2D1::RectF(kBarSidePad + cancelW + 12.f, y, w_ - kBarSidePad - doneW - 12.f, y + kPillH), 13.f, t.text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
+}
+
+// While picking: a circle at an app's top right, ticked when picked; a folder shows how many of its apps are.
+void Launchpad::PaintPickMark(Canvas& c, const Theme& t, const CatalogApp& app, int index, D2D1_RECT_F icon)
+{
+    if (!Picking() || index < 0)
+        return;
+    const float r = std::max(8.f, (icon.right - icon.left) * 0.13f), cx = icon.right - r * 0.45f, cy = icon.top + r * 0.45f;
+    if (const auto* folder = FolderApps(app.id)) {
+        const auto n = std::ranges::count_if(*folder, [&](const CatalogApp& a) { return picked_.contains(a.id); });
+        if (n == 0)
+            return;
+        const std::wstring count = std::to_wstring(n);
+        const float half = std::max(r, c.TextWidth(count, r * 1.1f, DWRITE_FONT_WEIGHT_SEMI_BOLD) / 2 + r * 0.45f);
+        const D2D1_RECT_F badge = D2D1::RectF(cx - half, cy - r, cx + half, cy + r);
+        c.Fill(badge, r, t.accent);
+        c.Text(count, badge, r * 1.1f, D2D1::ColorF(1, 1, 1, 1), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
+        return;
+    }
+    const D2D1_RECT_F dot = D2D1::RectF(cx - r, cy - r, cx + r, cy + r);
+    c.Fill(D2D1::RectF(dot.left, dot.top + 1, dot.right, dot.bottom + 1), r, D2D1::ColorF(0, 0, 0, 0.18f));
+    c.Fill(dot, r, D2D1::ColorF(1, 1, 1, 0.92f));
+    c.Stroke(dot, r, D2D1::ColorF(0, 0, 0, 0.28f), 1.25f);
+    const float on = Hover(c, -30000 - index, picked_.contains(app.id));
+    if (on <= 0.001f)
+        return;
+    c.BeginGroup(on, 0.6f + 0.4f * on, cx, cy);
+    c.Fill(dot, r, t.accent);
+    c.Glyph(L"\uE73E", dot, r * 1.05f, D2D1::ColorF(1, 1, 1, 1));
+    c.EndGroup();
+}
+
 void Launchpad::PaintHoverTip(Canvas& c, const Theme& /*t*/)
 {
-    if (tipText_.empty() || lifted_ >= 0 || menuOpen_ || closing_)
+    if (tipText_.empty() || lifted_ >= 0 || menuOpen_ || closing_ || dragging_ || loading_ || inlineEdit_ != InlineEdit::None ||
+        std::fabs(pageShown_ - float(page_)) > 0.01f || OpenAmount(c.now) < 1.f || (revealedMs_ > openedMs_ && (c.now - revealedMs_) < kOpenMs) ||
+        (gridRevealMs_ > 0 && (c.now - gridRevealMs_) < kCatRevealMs))
         return;
     constexpr float kTipFontSize = 12.5f;
     const D2D1_RECT_F bounds = D2D1::RectF(12.f, grid_.gridTop, w_ - 12.f, h_ - 12.f);

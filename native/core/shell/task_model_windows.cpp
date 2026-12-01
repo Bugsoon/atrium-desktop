@@ -144,14 +144,11 @@ std::wstring LauncherOf(HANDLE process, DWORD pid, ULONGLONG created, const std:
     if (!parent || !GetProcessTimes(parent.get(), &c, &e, &k, &u) || ((static_cast<ULONGLONG>(c.dwHighDateTime) << 32) | c.dwLowDateTime) > created)
         return {}; // that id is another, later process now
     std::wstring launcher = TaskProcessImagePath(parent.get());
-    const size_t slash = launcher.find_last_of(L'\\');
-    if (slash == std::wstring::npos)
-        return {};
-    std::wstring dir = Lower(launcher.substr(0, slash + 1)), own = Lower(exePath);
-    if (!own.starts_with(dir) || own.find(L'\\', dir.size()) == std::wstring::npos)
+    const std::wstring launcherLower = NormalizePathLower(launcher);
+    const std::wstring ownLower = NormalizePathLower(exePath);
+    if (!IsInSubdirectory(launcherLower, ownLower))
         return {}; // not in a folder below the launcher's
-    std::wstring stem = Lower(FileStem(launcher));
-    if (stem.size() < 4 || !Lower(FileStem(exePath)).starts_with(stem))
+    if (!StemsSharePrefix(FileStem(launcherLower), FileStem(ownLower)))
         return {};
     return launcher;
 }

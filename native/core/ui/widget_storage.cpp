@@ -1,4 +1,5 @@
 #include "ui/widget_internal.h"
+#include "ui/stage_merge.h"
 
 #include "localization.h"
 #include "log.h"
@@ -393,15 +394,20 @@ RECT DesktopWidgets::DrawerWorkArea() const
 RECT DesktopWidgets::WorkArea() const
 {
     RECT wa = DrawerWorkArea();
-    if (!barVisible_)
-        return wa;
-    const LONG room = LONG(std::lround(90 * PopupScale(wa)));
-    switch (barEdge_) {
-    case BarEdge::Top: wa.top = std::min(wa.bottom, wa.top + room); break;
-    case BarEdge::Left: wa.left = std::min(wa.right, wa.left + room); break;
-    case BarEdge::Right: wa.right = std::max(wa.left, wa.right - room); break;
-    default: wa.bottom = std::max(wa.top, wa.bottom - room); break;
+    if (barVisible_) {
+        const LONG room = LONG(std::lround(90 * PopupScale(wa)));
+        switch (barEdge_) {
+        case BarEdge::Top: wa.top = std::min(wa.bottom, wa.top + room); break;
+        case BarEdge::Left: wa.left = std::min(wa.right, wa.left + room); break;
+        case BarEdge::Right: wa.right = std::max(wa.left, wa.right - room); break;
+        default: wa.bottom = std::max(wa.top, wa.bottom - room); break;
+        }
     }
+    const LONG strip = LONG(std::lround(kStageStripW * PopupScale(wa)));
+    if (stageSide_ < 0)
+        wa.left = std::min(wa.right, wa.left + strip);
+    else if (stageSide_ > 0)
+        wa.right = std::max(wa.left, wa.right - strip);
     return wa;
 }
 

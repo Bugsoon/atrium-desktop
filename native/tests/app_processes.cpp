@@ -290,12 +290,14 @@ void CheckHiddenMainWindow()
                                   {{100, 100, 299, 300}, WS_OVERLAPPEDWINDOW, 0, false},
                                   {{100, 100, 400, 249}, WS_OVERLAPPEDWINDOW, 0, false}}) == -1,
             "owned, tool and small windows are never the main one");
-    Require(PickHiddenMainWindow({{{0, 0, 1920, 1080}, WS_POPUP, 0, false},
+    Require(PickHiddenMainWindow({{{0, 0, 1920, 1080}, WS_POPUP | WS_THICKFRAME, 0, false},
                                   {{0, 0, 400, 300}, WS_OVERLAPPEDWINDOW, 0, false},
                                   {{152, 152, 2880, 1591}, WS_CAPTION | WS_THICKFRAME, 0, false}}) == 2,
             "the largest captioned window comes before a larger uncaptioned one");
-    Require(PickHiddenMainWindow({{{0, 0, 300, 200}, WS_POPUP, 0, false}, {{0, 0, 1280, 800}, WS_POPUP, 0, false}}) == 1,
-            "among uncaptioned windows the largest");
+    Require(PickHiddenMainWindow({{{0, 0, 300, 200}, WS_POPUP | WS_THICKFRAME, 0, false}, {{0, 0, 1280, 800}, WS_POPUP | WS_THICKFRAME, 0, false}}) == 1,
+            "among uncaptioned custom-chrome windows the largest");
+    Require(PickHiddenMainWindow({{{0, 0, 1134, 361}, WS_POPUP, 0, false}, {{0, 0, 1134, 361}, WS_POPUP, WS_EX_TOPMOST, false}}) == -1,
+            "frameless popup overlays without app frame style are skipped");
 }
 } // namespace
 

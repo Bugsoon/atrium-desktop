@@ -8,15 +8,14 @@ public sealed partial class StageInspector : UserControl
 {
     private Func<BarSettings>? _settings;
     private Func<bool>? _isLoading;
-    private Action<bool, bool>? _onChanged;
-    private bool _settingSide;
+    private Action<bool>? _onChanged;
 
     public StageInspector()
     {
         InitializeComponent();
     }
 
-    internal void Bind(Func<BarSettings> settings, Func<bool> isLoading, Action<bool, bool> onChanged)
+    internal void Bind(Func<BarSettings> settings, Func<bool> isLoading, Action<bool> onChanged)
     {
         _settings = settings;
         _isLoading = isLoading;
@@ -35,27 +34,20 @@ public sealed partial class StageInspector : UserControl
         StageAvoidSwitch.IsOn = s.StageAvoid;
     }
 
-    internal void SetSide(bool isRight)
+    private void Apply(Action<BarSettings> update, bool refreshPreview = false)
     {
-        _settingSide = true;
-        (isRight ? StageRight : StageLeft).IsChecked = true;
-        _settingSide = false;
-    }
-
-    private void Apply(Action<BarSettings> update, bool refreshPreview = false, bool syncWidgets = false)
-    {
-        if (_settingSide || _isLoading?.Invoke() != false || _settings == null) return;
+        if (_isLoading?.Invoke() != false || _settings == null) return;
         update(_settings());
-        _onChanged?.Invoke(refreshPreview, syncWidgets);
+        _onChanged?.Invoke(refreshPreview);
     }
 
     private void OnStageToggled(object sender, RoutedEventArgs e) =>
-        Apply(s => s.StageManager = StageSwitch.IsOn, refreshPreview: true, syncWidgets: StageSwitch.IsOn);
+        Apply(s => s.StageManager = StageSwitch.IsOn, refreshPreview: true);
 
     private void OnStageSideChecked(object sender, RoutedEventArgs e)
     {
         if (sender is not RadioButton { Tag: string tag }) return;
-        Apply(s => s.StageOnRight = tag == "right", refreshPreview: true, syncWidgets: _settings?.Invoke().StageManager == true);
+        Apply(s => s.StageOnRight = tag == "right", refreshPreview: true);
     }
 
     private void OnStageModeChecked(object sender, RoutedEventArgs e)

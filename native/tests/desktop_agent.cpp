@@ -137,7 +137,7 @@ void TestCommandSerialization()
                              tray::HostAction::Left,
                              {},
                              {},
-                             {{1, RECT{0, 1000, 1920, 1080}, true}, {2, RECT{1920, 1000, 3840, 1080}, false}}};
+                             {{1, {0, 1000, 1920, 1080}, true}, {2, {1920, 1000, 3840, 1080}, false}}};
     AgentCommandMessage syncParsed;
     Check(ValidateAndParseAgentCommand(SerializeAgentCommand(sync), syncParsed) && syncParsed.bars == sync.bars, "sync-drop-bars round-trip matches");
 
@@ -180,42 +180,41 @@ void TestEventSerializationAndBounds()
 
     AgentEventMessage dragOver{AgentEventType::DragOver, 0, {}, false, TrayHostYieldReason::None, POINT{50, 900}};
     AgentEventMessage dragParsed;
-    Check(ValidateAndParseAgentEvent(SerializeAgentEvent(dragOver), dragParsed) && dragParsed.pt.x == 50 && dragParsed.pt.y == 900,
-          "drag-over point round-trip");
+    Check(ValidateAndParseAgentEvent(SerializeAgentEvent(dragOver), dragParsed) && dragParsed.pt.x == 50 && dragParsed.pt.y == 900, "drag-over round-trip");
 
     AgentEventMessage drop{AgentEventType::Drop, 7777, {}, false, TrayHostYieldReason::None, {}, L"app-1", {L"C:\\test\\a.txt", L"C:\\test\\b.txt"}};
     AgentEventMessage dropParsed;
     Check(ValidateAndParseAgentEvent(SerializeAgentEvent(drop), dropParsed) && dropParsed.opId == 7777 && dropParsed.key == drop.key &&
               dropParsed.paths == drop.paths,
-          "drop payload + opId round-trip");
+          "drop round-trip");
 
     AgentCommandMessage cmdParsed;
     Check(!ValidateAndParseAgentEvent(std::string(kMaxAgentMessageBytes + 1, 'a'), snapParsed), "reject event > 2MB");
     Check(!ValidateAndParseAgentCommand(std::string(kMaxAgentMessageBytes + 1, 'a'), cmdParsed), "reject cmd > 2MB");
     AgentEventMessage badDrop = drop;
     badDrop.key.clear();
-    Check(!ValidateAndParseAgentEvent(SerializeAgentEvent(badDrop), dropParsed), "reject drop with empty key");
+    Check(!ValidateAndParseAgentEvent(SerializeAgentEvent(badDrop), dropParsed), "reject empty key drop");
     badDrop = drop, badDrop.paths.assign(kMaxAgentDropPaths + 1, L"C:\\x.txt");
-    Check(!IsValidAgentDropPayload(badDrop.key, badDrop.paths), "helper rejects drop count > 64");
+    Check(!IsValidAgentDropPayload(badDrop.key, badDrop.paths), "reject drop > 64");
     std::string overDropJson = R"({"evt":"drop","key":"k","paths":[)";
     for (size_t i = 0; i <= kMaxAgentDropPaths; ++i)
         overDropJson += (i > 0 ? R"(,"C:\\x")" : R"("C:\\x")");
-    Check(!ValidateAndParseAgentEvent(overDropJson + "]}", dropParsed), "reject drop json with > 64 paths");
-    const std::string longPathJson = std::string(R"({"evt":"drop","key":"k","paths":[")") + std::string(kMaxAgentPathLength + 1, 'a') + R"("]})";
-    Check(!ValidateAndParseAgentEvent(longPathJson, dropParsed), "reject drop json with path > 4096");
+    Check(!ValidateAndParseAgentEvent(overDropJson + "]}", dropParsed), "reject drop json > 64 paths");
+    const std::string longPathJson = R"({"evt":"drop","key":"k","paths":[")" + std::string(kMaxAgentPathLength + 1, 'a') + R"("]})";
+    Check(!ValidateAndParseAgentEvent(longPathJson, dropParsed), "reject drop json path > 4096");
 
     AgentTrayIconDto badIcon = icon;
     badIcon.width = kMaxAgentIconDimension + 1, badIcon.height = 1, badIcon.pixels.assign(static_cast<size_t>(badIcon.width) * 4, 0);
-    Check(!IsValidAgentTrayIconDto(badIcon), "helper rejects icon > 256px");
+    Check(!IsValidAgentTrayIconDto(badIcon), "reject icon > 256px");
     const std::string badIconJson = R"({"evt":"tray-snapshot","yielded":false,"yieldReason":"none","icons":[{"key":"k","hwnd":"1","uid":1,)"
                                     R"("callback":1,"version":4,"showTip":false,"tip":"","exe":"","pid":1,"imageVersion":"1","hidden":false,)"
                                     R"("added":"1","flashing":false,"width":257,"height":1,"pixels":"AAAA"}]})";
-    Check(!ValidateAndParseAgentEvent(badIconJson, snapParsed), "reject snapshot json with icon > 256px");
+    Check(!ValidateAndParseAgentEvent(badIconJson, snapParsed), "reject snapshot json > 256px");
     std::string tooManyIcons = R"({"evt":"tray-snapshot","yielded":false,"yieldReason":"none","icons":[)";
     for (size_t i = 0; i <= kMaxAgentTrayIcons; ++i)
         tooManyIcons += std::string(i > 0 ? "," : "") + R"({"key":"k","hwnd":"1","uid":1,"callback":1,"version":4,"showTip":false,)"
                                                         R"("tip":"","exe":"","pid":1,"imageVersion":"0","hidden":false,"added":"1","flashing":false})";
-    Check(!ValidateAndParseAgentEvent(tooManyIcons + "]}", snapParsed), "reject snapshot json with > 128 icons");
+    Check(!ValidateAndParseAgentEvent(tooManyIcons + "]}", snapParsed), "reject snapshot > 128 icons");
 }
 
 void TestSupervisorPolicy()
@@ -272,24 +271,18 @@ void TestLoopbackPipeAndClient()
     Check(client.Yielded() && client.YieldReason() == TrayHostYieldReason::OtherProcess, "yield state updated");
     Check(trayCalls.load() >= 2 && yieldCalls.load() >= 1, "tray and yield callbacks fired");
 
-    AgentEventMessage drag{AgentEventType::DragOver, 0, {}, false, TrayHostYieldReason::None, POINT{50, 10}};
-    Check(SendNamedPipeOneShot(evtPipe, SerializeAgentEvent(drag), replyRaw, 2000), "send drag-over");
-    Check(ValidateAndParseAgentEventReply(replyRaw, replyParsed) && replyParsed.allow && replyParsed.key == L"app-target", "drag-over allowed");
-
+    auto sendEvt = [&](const AgentEventMessage& m) {
+        return SendNamedPipeOneShot(evtPipe, SerializeAgentEvent(m), replyRaw, 2000) && ValidateAndParseAgentEventReply(replyRaw, replyParsed);
+    };
+    Check(sendEvt({AgentEventType::DragOver, 0, {}, false, TrayHostYieldReason::None, POINT{50, 10}}) && replyParsed.allow && replyParsed.key == L"app-target",
+          "drag-over allowed");
     AgentEventMessage drop{AgentEventType::Drop, 101, {}, false, TrayHostYieldReason::None, {}, L"app-target", {L"C:\\file1.txt"}};
     acceptDrop.store(false);
-    Check(SendNamedPipeOneShot(evtPipe, SerializeAgentEvent(drop), replyRaw, 2000), "send rejected drop");
-    Check(ValidateAndParseAgentEventReply(replyRaw, replyParsed) && replyParsed.ok && !replyParsed.allow && dropCalls.load() == 0,
-          "rejected drop returns allow=false");
-
+    Check(sendEvt(drop) && replyParsed.ok && !replyParsed.allow && dropCalls.load() == 0, "rejected drop returns allow=false");
     acceptDrop.store(true), drop.opId = 102;
-    Check(SendNamedPipeOneShot(evtPipe, SerializeAgentEvent(drop), replyRaw, 2000), "send accepted drop");
-    Check(ValidateAndParseAgentEventReply(replyRaw, replyParsed) && replyParsed.ok && replyParsed.allow && dropCalls.load() == 1 &&
-              droppedKey == L"app-target" && droppedPaths.size() == 1,
+    Check(sendEvt(drop) && replyParsed.ok && replyParsed.allow && dropCalls.load() == 1 && droppedKey == L"app-target" && droppedPaths.size() == 1,
           "drop callback accepted files");
-    Check(SendNamedPipeOneShot(evtPipe, SerializeAgentEvent(drop), replyRaw, 2000), "send duplicate opId drop");
-    Check(ValidateAndParseAgentEventReply(replyRaw, replyParsed) && replyParsed.ok && !replyParsed.allow && dropCalls.load() == 1,
-          "duplicate drop opId deduplicated");
+    Check(sendEvt(drop) && replyParsed.ok && !replyParsed.allow && dropCalls.load() == 1, "duplicate drop opId deduplicated");
     client.Shutdown();
 }
 
@@ -339,21 +332,12 @@ void TestEvtPeerBindingAndVerifyHelper()
 void TestSupervisorExhaustionAndHostRoundTrip()
 {
     std::atomic_int spawnAttempts{0};
-    DesktopAgentClientOptions failOpts{
-        0,
-        0,
-        1,
-        UniquePipe(L"FailCmd", 2),
-        UniquePipe(L"FailEvt", 2),
-        true,
-        false,
-        false,
-        [&](const std::wstring&, DWORD& errOut) -> HANDLE { return spawnAttempts.fetch_add(1), errOut = ERROR_ACCESS_DENIED, nullptr; },
-        50};
+    auto failSpawn = [&](const std::wstring&, DWORD& errOut) -> HANDLE { return spawnAttempts.fetch_add(1), errOut = ERROR_ACCESS_DENIED, nullptr; };
+    DesktopAgentClientOptions failOpts{0, 0, 1, UniquePipe(L"FailCmd", 2), UniquePipe(L"FailEvt", 2), true, false, false, failSpawn, 50};
     {
         DesktopAgentClient client({}, failOpts);
-        Check(WaitUntil([&] { return client.Degraded(); }, 12000), "supervisor enters degraded mode after max restarts");
-        Check(spawnAttempts.load() == DesktopAgentSupervisorPolicy::kMaxRestartAttempts + 1, "exact 1 initial + 3 restart attempts");
+        Check(WaitUntil([&] { return client.Degraded(); }, 12000) && spawnAttempts.load() == DesktopAgentSupervisorPolicy::kMaxRestartAttempts + 1,
+              "supervisor exhausts 1 initial + 3 retries into degraded mode");
         client.Shutdown();
     }
 
@@ -394,25 +378,23 @@ void TestSlowStaCommandTimeoutNoUaf()
 
     const winrt::handle pipe{ConnectSameUserPipeClient(cmdPipe, 3000)};
     Check(pipe.get() != INVALID_HANDLE_VALUE && pipe, "connected to slow-STA host");
+    auto sendExpect = [&](HANDLE p, const AgentCommandMessage& c, bool ok, const wchar_t* err, const char* msg) {
+        std::string raw;
+        AgentCommandReply r;
+        Check(SendPipeRequestOverlapped(p, SerializeAgentCommand(c), raw, 2000) && ValidateAndParseAgentCommandReply(raw, r) && r.ok == ok &&
+                  (!err || r.error == err),
+              msg);
+    };
     if (pipe.get() != INVALID_HANDLE_VALUE) {
-        std::string rawReply;
-        AgentCommandReply reply;
-        AgentCommandMessage slowCmd{AgentCommandType::SetTrayPlaces, 0, false, RECT{0, 0, 10, 10}};
-        Check(SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand(slowCmd), rawReply, 2000) && ValidateAndParseAgentCommandReply(rawReply, reply) &&
-                  !reply.ok && reply.error == L"sta_timeout",
-              "slow STA command returned sta_timeout without blocking caller");
-        AgentCommandMessage queuedCmd{AgentCommandType::SyncDropBars};
-        Check(SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand(queuedCmd), rawReply, 2000) && ValidateAndParseAgentCommandReply(rawReply, reply) &&
-                  !reply.ok && reply.error == L"sta_timeout",
-              "queued command behind slow STA task timed out and cancelled");
+        sendExpect(pipe.get(), {AgentCommandType::SetTrayPlaces, 0, false, RECT{0, 0, 10, 10}}, false, L"sta_timeout",
+                   "slow STA command returned sta_timeout without blocking caller");
+        sendExpect(pipe.get(), {AgentCommandType::SyncDropBars}, false, L"sta_timeout", "queued command behind slow STA task timed out and cancelled");
         std::this_thread::sleep_for(std::chrono::milliseconds(220));
         Check(slowStarted.load() == 1 && slowFinished.load() == 1 && syncCalled.load() == 0,
               "running slow STA task completed without UAF and cancelled queued task was skipped");
-        AgentCommandMessage pingCmd{AgentCommandType::Ping}, quitCmd{AgentCommandType::Quit};
-        Check(SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand(pingCmd), rawReply, 2000) && ValidateAndParseAgentCommandReply(rawReply, reply) &&
-                  reply.ok,
-              "host remains healthy after STA timeout");
-        SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand(quitCmd), rawReply, 2000);
+        sendExpect(pipe.get(), {AgentCommandType::Ping}, true, nullptr, "host remains healthy after STA timeout");
+        std::string ignored;
+        SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand({AgentCommandType::Quit}), ignored, 2000);
     }
     SetEvent(stopEvt.get());
     if (hostThread.joinable())
@@ -428,11 +410,8 @@ void TestStalledReaderShutdownUnder500ms()
 
     const winrt::handle evtCli{ConnectSameUserPipeClient(evtPipe, 2000)};
     Check(evtCli.get() != INVALID_HANDLE_VALUE && evtCli, "stalled Evt client connected");
-    if (evtCli.get() != INVALID_HANDLE_VALUE) {
-        AgentEventMessage snap;
-        snap.type = AgentEventType::TraySnapshot;
-        WriteNoReadOverlapped(evtCli.get(), SerializeAgentEvent(snap));
-    }
+    if (evtCli.get() != INVALID_HANDLE_VALUE)
+        WriteNoReadOverlapped(evtCli.get(), SerializeAgentEvent({AgentEventType::TraySnapshot}));
     const ULONGLONG t0 = GetTickCount64();
     client.Shutdown();
     Check(GetTickCount64() - t0 < 500, "Evt server shuts down in < 500ms despite stalled reader");
@@ -442,13 +421,10 @@ void TestStalledReaderShutdownUnder500ms()
     DesktopAgentHostOptions hostOpts{cmdPipe, UniquePipe(L"StallHostEvt", 31), 5000, stopEvt.get()};
     std::atomic<int> hostExit{-1};
     std::thread hostThread([&] { hostExit.store(RunDesktopAgentWithOptions(GetCurrentProcessId(), 88, GetModuleHandleW(nullptr), hostOpts)); });
-
     const winrt::handle cmdCli{ConnectSameUserPipeClient(cmdPipe, 2000)};
     Check(cmdCli.get() != INVALID_HANDLE_VALUE && cmdCli, "stalled Cmd client connected");
-    if (cmdCli.get() != INVALID_HANDLE_VALUE) {
-        AgentCommandMessage ping;
-        WriteNoReadOverlapped(cmdCli.get(), SerializeAgentCommand(ping));
-    }
+    if (cmdCli.get() != INVALID_HANDLE_VALUE)
+        WriteNoReadOverlapped(cmdCli.get(), SerializeAgentCommand({AgentCommandType::Ping}));
     const ULONGLONG t1 = GetTickCount64();
     SetEvent(stopEvt.get());
     if (hostThread.joinable())
@@ -461,20 +437,16 @@ void TestOpTrackerNoReplaySyncBarsAndAckState()
     RecentOpTracker tracker;
     for (uint64_t i = 1; i <= RecentOpTracker::kMaxSeenOps; ++i)
         Check(tracker.MarkSeenIfNew(i), "first 64 opIds accepted");
-    Check(!tracker.MarkSeenIfNew(RecentOpTracker::kMaxSeenOps), "recent opId deduplicated");
-    Check(tracker.MarkSeenIfNew(RecentOpTracker::kMaxSeenOps + 1), "65th opId accepted");
-    Check(tracker.MarkSeenIfNew(1), "oldest opId evicted after capacity 64");
+    Check(!tracker.MarkSeenIfNew(RecentOpTracker::kMaxSeenOps) && tracker.MarkSeenIfNew(RecentOpTracker::kMaxSeenOps + 1) && tracker.MarkSeenIfNew(1),
+          "opTracker deduplicates recent and evicts oldest after 64");
 
     TraySnapshotAckState ack;
     AgentTraySnapshot snap;
-    AgentTrayIconDto dto;
-    dto.key = L"k1", dto.imageVersion = 42, dto.width = 1, dto.height = 1, dto.pixels = {1, 2, 3, 4};
-    snap.icons.push_back(dto);
+    snap.icons.push_back(AgentTrayIconDto{L"k1", 0, 0, 0, 0, false, L"", L"", 0, 42, false, 0, false, 1, 1, {1, 2, 3, 4}});
     ack.RecordAck(1, snap, false);
-    Check(!ack.IsConfirmed(1, 42), "failed ack does not mark imageVersion confirmed");
+    Check(!ack.IsConfirmed(1, 42), "failed ack leaves unconfirmed");
     ack.RecordAck(1, snap, true);
-    Check(ack.IsConfirmed(1, 42), "successful ack marks imageVersion confirmed");
-    Check(!ack.IsConfirmed(2, 42), "session bump resets confirmed imageVersions");
+    Check(ack.IsConfirmed(1, 42) && !ack.IsConfirmed(2, 42), "ack confirms imageVersion and session bump resets");
 
     const std::wstring cmdPipe = UniquePipe(L"MockCmd", 40), evtPipe = UniquePipe(L"MockEvt", 40);
     const DWORD selfPid = GetCurrentProcessId();
@@ -563,17 +535,14 @@ void TestLaunchedProcessMatchAndReject()
             cmdPipe, GetCurrentProcessId(), 610, [&](const AgentCommandMessage&, AgentCommandReply&) { return pingCount.fetch_add(1), false; }, true);
         auto badOpts = MakeLoopbackOpts(cmdPipe, evtPipe, GetCurrentProcessId(), 610, 400);
         badOpts.spawnAgentOverride = [&](const std::wstring&, DWORD& errOut) -> HANDLE {
-            errOut = 0;
             HANDLE h = nullptr;
-            DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
-            return h;
+            return errOut = 0, DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS), h;
         };
         {
             DesktopAgentClient client({}, badOpts);
             Check(WaitUntil([&] { return client.Degraded(); }, 10000) && !client.Running() && pingCount.load() == 0,
                   "SpawnAndConnect rejects Cmd pipe peer whose PID mismatches launchedHandle before Ping");
-            decoyCmd.Stop();
-            client.Shutdown();
+            decoyCmd.Stop(), client.Shutdown();
         }
         TerminateProcess(pi.hProcess, 0), WaitForSingleObject(pi.hProcess, 2000), CloseHandle(pi.hProcess);
     }
@@ -583,16 +552,13 @@ void TestLaunchedProcessMatchAndReject()
     MockCmdServer okCmd(okCmdPipe, selfPid, 620, [](const AgentCommandMessage&, AgentCommandReply& r) { return r.ok = true, true; });
     auto okOpts = MakeLoopbackOpts(okCmdPipe, okEvtPipe, selfPid, 620);
     okOpts.spawnAgentOverride = [](const std::wstring&, DWORD& errOut) -> HANDLE {
-        errOut = 0;
         HANDLE h = nullptr;
-        DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
-        return h;
+        return errOut = 0, DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS), h;
     };
     {
         DesktopAgentClient client({}, okOpts);
         Check(WaitUntil([&] { return client.Running(); }) && client.AgentPid() == selfPid, "SpawnAndConnect accepts Cmd pipe peer matching launchedHandle");
-        okCmd.Stop();
-        client.Shutdown();
+        okCmd.Stop(), client.Shutdown();
     }
 }
 
@@ -612,12 +578,11 @@ void TestHostSyncDropBarsFailurePropagates()
         AgentCommandMessage syncCmd{AgentCommandType::SyncDropBars, 0, false, {}, L"", tray::HostAction::Left, {}, {}, {{1, RECT{0, 0, 100, 40}, true}}};
         Check(SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand(syncCmd), rawReply, 2000) && ValidateAndParseAgentCommandReply(rawReply, reply) &&
                   !reply.ok && reply.error == L"overlay_sync_failed",
-              "SyncDropBars overlay failure propagates reply.ok == false");
-        AgentCommandMessage emptySync{AgentCommandType::SyncDropBars}, quitCmd{AgentCommandType::Quit};
-        Check(SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand(emptySync), rawReply, 2000) && ValidateAndParseAgentCommandReply(rawReply, reply) &&
-                  reply.ok,
-              "SyncDropBars with no visible bars returns reply.ok == true");
-        SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand(quitCmd), rawReply, 2000);
+              "SyncDropBars overlay failure propagates");
+        Check(SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand({AgentCommandType::SyncDropBars}), rawReply, 2000) &&
+                  ValidateAndParseAgentCommandReply(rawReply, reply) && reply.ok,
+              "SyncDropBars empty succeeds");
+        SendPipeRequestOverlapped(pipe.get(), SerializeAgentCommand({AgentCommandType::Quit}), rawReply, 2000);
     }
     SetEvent(stopEvt.get());
     if (hostThread.joinable())
@@ -702,8 +667,7 @@ void TestHostOversizedIconAndReconnectResync()
                                      stopEvt.get(),
                                      {},
                                      false,
-                                     [&](auto s, const auto&) {
-                                         pushSnap = std::move(s), SetEvent(hostReady.get()); }};
+                                     [&](auto s, const auto&) { pushSnap = std::move(s), SetEvent(hostReady.get()); }};
     std::atomic<int> hostExit{-1};
     std::thread hostThread([&] { hostExit.store(RunDesktopAgentWithOptions(GetCurrentProcessId(), 800, GetModuleHandleW(nullptr), hostOpts)); });
     Check(WaitForSingleObject(hostReady.get(), 3000) == WAIT_OBJECT_0, "resync test host ready");
@@ -769,10 +733,52 @@ void TestTrayModelSendHostedNoUntrustedRelay()
     Check(status == HostSendStatus::NotSent && traySendObserved.load() == 1 && relayCount.load() == 0,
           "Core skipped blind High-token SendNotifyMessageW relay for higherIntegrity target");
 
-    mockCmd.Stop();
-    client.Shutdown();
+    mockCmd.Stop(), client.Shutdown();
     if (targetHwnd)
         DestroyWindow(targetHwnd);
+}
+
+void TestPackageFamilyAndNearLimitSnapshot()
+{
+    AgentEventMessage parsed;
+    const std::string hdr = R"({"evt":"tray-snapshot","yielded":false,"yieldReason":"none","icons":[{"key":"k","hwnd":"1","uid":1,"callback":1,)"
+                            R"("version":4,"showTip":false,"tip":"L","exe":"c:\\a.exe","pid":1,"imageVersion":"0","hidden":false,"added":"1","flashing":false)";
+    Check(ValidateAndParseAgentEvent(hdr + "}]}", parsed) && parsed.snapshot.icons[0].packageFamily.empty(), "old JSON omits packageFamily");
+    Check(!ValidateAndParseAgentEvent(hdr + R"(,"packageFamily":123}]})", parsed), "non-string packageFamily rejected");
+    AgentEventMessage fam;
+    fam.type = AgentEventType::TraySnapshot;
+    fam.snapshot.icons.push_back(AgentTrayIconDto{L"hwnd:1:1", 1, 1, 1, 4, false, L"", L"c:\\a.exe", 1, 0, false, 1, false});
+    Check(SerializeAgentEvent(fam).find("\"packageFamily\"") == std::string::npos, "empty packageFamily omitted");
+    auto rt = [&](const std::wstring& pf) {
+        fam.snapshot.icons[0].packageFamily = pf;
+        return ValidateAndParseAgentEvent(SerializeAgentEvent(fam), parsed) && parsed.snapshot.icons[0].packageFamily == pf;
+    };
+    Check(rt(L"contoso.app_vnfbjjvc1q4p6"), "packageFamily round-trips");
+    Check(IsValidAgentTrayIconDto(fam.snapshot.icons[0]) && rt(std::wstring(kMaxAgentPackageFamilyLength, L'p')), "256 UTF-16 accepted");
+    fam.snapshot.icons[0].packageFamily.assign(kMaxAgentPackageFamilyLength + 1, L'p');
+    Check(!IsValidAgentTrayIconDto(fam.snapshot.icons[0]) && !ValidateAndParseAgentEvent(SerializeAgentEvent(fam), parsed), "257 UTF-16 rejected");
+    HostIcon hostIcon;
+    hostIcon.key = L"hwnd:2:1", hostIcon.exe = L"c:\\app.exe", hostIcon.packageFamily = L"contoso.app_vnfbjjvc1q4p6";
+    TraySnapshotAckState ack;
+    size_t budgetUsed = 0;
+    bool deferred = false;
+    Check(BuildAgentTrayIconDto(hostIcon, 0, 1, 1024, budgetUsed, ack, deferred).packageFamily == hostIcon.packageFamily, "dto sets packageFamily");
+    AgentEventMessage bigSnap;
+    bigSnap.type = AgentEventType::TraySnapshot;
+    const std::vector<uint8_t> px(128ULL * 128ULL * 4ULL, 0x5A);
+    auto pushIcon = [&](size_t i, const std::wstring& pf) {
+        bigSnap.snapshot.icons.push_back(
+            {L"hwnd:" + std::to_wstring(i) + L":1", i + 1, 1, 1, 4, false, L"Icon", L"c:\\app.exe", DWORD(i + 10), i + 1, false, i, false, 128, 128, px, pf});
+    };
+    for (size_t i = 0; i < 23; ++i)
+        pushIcon(i, L"contoso.app_vnfbjjvc1q4p6");
+    const std::string nearRaw = SerializeAgentEvent(bigSnap);
+    Check(nearRaw.size() > 1900 * 1024 && nearRaw.size() <= kMaxAgentMessageBytes && ValidateAndParseAgentEvent(nearRaw, parsed) &&
+              parsed.snapshot.icons.size() == 23 && parsed.snapshot.icons[22].pixels == px,
+          "near-2MiB snapshot round-trips");
+    pushIcon(23, L"");
+    Check(SerializeAgentEvent(bigSnap).size() > kMaxAgentMessageBytes && !ValidateAndParseAgentEvent(SerializeAgentEvent(bigSnap), parsed),
+          "snapshot > 2 MiB rejected");
 }
 
 } // namespace
@@ -780,20 +786,11 @@ void TestTrayModelSendHostedNoUntrustedRelay()
 int main()
 {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    TestPipeNames();
-    TestCommandSerialization();
-    TestEventSerializationAndBounds();
-    TestSupervisorPolicy();
-    TestLoopbackPipeAndClient();
-    TestEvtPeerBindingAndVerifyHelper();
-    TestSupervisorExhaustionAndHostRoundTrip();
-    TestSlowStaCommandTimeoutNoUaf();
-    TestStalledReaderShutdownUnder500ms();
-    TestOpTrackerNoReplaySyncBarsAndAckState();
-    TestTrayModelSendHostedNoUntrustedRelay();
-    TestLaunchedProcessMatchAndReject();
-    TestHostSyncDropBarsFailurePropagates();
-    TestHostOversizedIconAndReconnectResync();
+    TestPipeNames(), TestCommandSerialization(), TestEventSerializationAndBounds(), TestSupervisorPolicy(), TestLoopbackPipeAndClient();
+    TestEvtPeerBindingAndVerifyHelper(), TestSupervisorExhaustionAndHostRoundTrip(), TestSlowStaCommandTimeoutNoUaf();
+    TestStalledReaderShutdownUnder500ms(), TestOpTrackerNoReplaySyncBarsAndAckState(), TestTrayModelSendHostedNoUntrustedRelay();
+    TestLaunchedProcessMatchAndReject(), TestHostSyncDropBarsFailurePropagates(), TestHostOversizedIconAndReconnectResync();
+    TestPackageFamilyAndNearLimitSnapshot();
     winrt::uninit_apartment();
     return g_failures == 0 ? 0 : 1;
 }

@@ -7,8 +7,10 @@
 #include "log.h"
 #include "settings.h"
 #include "settings_server.h"
+#include "shell/folder_stacks.h"
 #include "shell/jump_list.h"
 #include "shell/quick_links.h"
+#include "shell/shell_icon.h"
 #include "shell/shell_launch.h"
 #include "shell/shell_verbs.h"
 #include "ui/stage_manager.h"
@@ -18,7 +20,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <filesystem>
 #include <set>
 #include <utility>
 
@@ -140,7 +141,8 @@ void LaunchJumpItem(const JumpItem& item)
     if (!item.program.empty()) {
         LaunchShellAsync(L"open", item.program, item.args);
     } else if (item.folder && !item.target.empty()) {
-        LaunchShellAsync(L"open", L"explorer.exe", L"\"" + item.target + L"\"");
+        if (const std::wstring arg = FormatExplorerFolderArg(item.target); !arg.empty())
+            LaunchShellAsync(L"open", L"explorer.exe", arg);
     } else if (!item.target.empty()) {
         LaunchShellAsync(L"open", item.target);
     }
@@ -197,8 +199,10 @@ void ExecuteAppMenuCommand(const AppCommandContext& ctx, int cmd)
         break;
     case CmdRunAs:
         if (!ctx.appPath.empty()) {
-            const std::wstring args = ctx.pinnedEntry ? ctx.pinnedEntry->args : std::wstring{};
-            LaunchShellAsync(L"runas", ctx.appPath, args, std::filesystem::path(ctx.appPath).parent_path().wstring());
+            const bool link = IsLink(ctx.appPath);
+            const std::wstring args = link ? std::wstring{} : (ctx.pinnedEntry ? ctx.pinnedEntry->args : ctx.target.pin.args);
+            const std::wstring dir = link ? std::wstring{} : ParentDirectoryPath(ctx.appPath);
+            LaunchShellAsync(L"runas", ctx.appPath, args, dir);
         }
         break;
     case CmdProperties: ShowShellProperties(ctx.env.host, ctx.appPath); break;

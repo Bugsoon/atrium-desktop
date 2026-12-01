@@ -3,6 +3,7 @@
 
 #include "notice.h"
 #include "shell/messengers.h"
+#include "win32_path.h"
 
 #include <windows.h>
 
@@ -17,7 +18,6 @@ class TrayModel;
 struct TrayIcon;
 class WeChatSource;
 
-std::wstring ExtractPackageFamilyName(std::wstring_view aumidOrWindowsAppsExe);
 bool TrayIconMatchesNotice(const TrayIcon& icon, const Notice& n);
 
 enum class NoticeAppRoute { OpenSystemNotificationCenter, ActivateTitleWindow, WeChatOpenChat, ClickTrayIcon, ShowAppWindow, ActivateAumid, ShellOpen };

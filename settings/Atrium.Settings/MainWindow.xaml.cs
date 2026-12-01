@@ -208,13 +208,8 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         MainSystem.Bind(() => CurrentSettings, () => _loading, Changed);
         SideStart.Bind(() => CurrentSettings, () => _loading, Changed);
-        SideStage.Bind(() => CurrentSettings, () => _loading, (refreshPreview, syncWidgets) =>
+        SideStage.Bind(() => CurrentSettings, () => _loading, refreshPreview =>
         {
-            if (syncWidgets)
-            {
-                CurrentSettings.WidgetsOnRight = !CurrentSettings.StageOnRight;
-                SideWidgets.SetSide(CurrentSettings.WidgetsOnRight);
-            }
             Changed();
             if (refreshPreview && _page == 5) ShowStagePreview(true);
         });
@@ -224,11 +219,6 @@ public sealed partial class MainWindow : Window, IDisposable
             () => { UpdateGallery(); if (!_loading) Changed(); },
             () =>
             {
-                if (CurrentSettings.StageManager)
-                {
-                    CurrentSettings.StageOnRight = !CurrentSettings.WidgetsOnRight;
-                    SideStage.SetSide(CurrentSettings.StageOnRight);
-                }
                 ShowWidgetMap();
                 Changed();
             },

@@ -27,12 +27,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace atrium {
@@ -40,7 +44,13 @@ namespace atrium {
 enum class TrayHostYieldReason { None, OtherProcess, RapidLoss, StartAllBack };
 enum class HostSendStatus { NotSent, Partial, Sent, Unknown };
 
-const wchar_t* YieldReasonName(TrayHostYieldReason reason);
+inline const wchar_t* YieldReasonName(TrayHostYieldReason reason)
+{
+    return reason == TrayHostYieldReason::OtherProcess ? L"other-process" :
+           reason == TrayHostYieldReason::RapidLoss    ? L"rapid-loss" :
+           reason == TrayHostYieldReason::StartAllBack ? L"startallback" :
+                                                         L"none";
+}
 // Every Shell_TrayWnd in z-order with its program, logged when that changes (#146).
 void LogShellTrayWindows();
 
@@ -190,7 +200,8 @@ struct HostIcon {
     UINT version = 0;  // NOTIFYICON_VERSION; 0 for the oldest protocol
     bool showTip = false; // NIF_SHOWTIP: a version 4 app wants the standard tooltip, no popup requests
     std::wstring tip;
-    std::wstring exe;  // lower-case full path of the window's process
+    std::wstring exe;           // lower-case full path of the window's process
+    std::wstring packageFamily; // lower-case MSIX package family name when known
     DWORD pid = 0;
     std::shared_ptr<const IconImage> image;
     uint64_t imageVersion = 0;
@@ -198,7 +209,169 @@ struct HostIcon {
     uint64_t added = 0;  // order of arrival
     tray::IconFlashState flash; // picture changes for a flashing icon
     ULONGLONG flashUntil = 0;   // flashing (a new message in QQ or WeChat) until then
+    bool imageIsFallback = false;
+    std::wstring fallbackAttemptedKey;
 };
+
+namespace tray {
+
+inline bool ShouldQueryHostOwnerIdentity(bool exists, HWND iconHwnd, DWORD iconPid, const std::wstring& iconExe, HWND msgHwnd, DWORD livePid)
+{
+    return msgHwnd != nullptr && livePid != 0 && (!exists || iconHwnd != msgHwnd || iconPid != livePid || iconExe.empty());
+}
+
+inline bool ApplyHostOwnerIdentity(HWND& iconHwnd, DWORD& iconPid, std::wstring& iconExe, std::wstring& iconFamily, HWND msgHwnd, DWORD livePid, bool didQuery,
+                                   DWORD queriedPid, std::wstring queriedExe, std::wstring queriedFamily)
+{
+    if (!msgHwnd)
+        return false;
+    const DWORD effectivePid = didQuery ? queriedPid : livePid;
+    if (effectivePid == 0) {
+        const bool invalidated = (iconHwnd == msgHwnd) && (iconPid != 0 || !iconExe.empty() || !iconFamily.empty());
+        if (iconHwnd == msgHwnd)
+            iconPid = 0, iconExe.clear(), iconFamily.clear();
+        return invalidated;
+    }
+    if (iconHwnd != msgHwnd || iconPid != effectivePid) {
+        const bool changedExisting = (iconHwnd != nullptr);
+        iconHwnd = msgHwnd, iconPid = effectivePid;
+        iconExe = didQuery ? std::move(queriedExe) : std::wstring{};
+        iconFamily = didQuery ? std::move(queriedFamily) : std::wstring{};
+        return changedExisting;
+    }
+    if (didQuery && iconExe.empty() && !queriedExe.empty())
+        iconExe = std::move(queriedExe);
+    if (didQuery && iconFamily.empty() && !queriedFamily.empty())
+        iconFamily = std::move(queriedFamily);
+    return false;
+}
+
+template<class IconT> inline void ApplyHostOwnerAndResetStaleArtwork(IconT& icon, HWND msgHwnd, DWORD livePid, bool didQuery, DWORD queriedPid,
+                                                                     std::wstring queriedExe, std::wstring queriedFamily)
+{
+    if (ApplyHostOwnerIdentity(icon.hwnd, icon.pid, icon.exe, icon.packageFamily, msgHwnd, livePid, didQuery, queriedPid, std::move(queriedExe),
+                               std::move(queriedFamily))) {
+        icon.image.reset();
+        icon.imageVersion = 0;
+        icon.imageIsFallback = false;
+        icon.fallbackAttemptedKey.clear();
+        icon.flash = {};
+        icon.flashUntil = 0;
+    }
+}
+
+struct FallbackArtworkJob {
+    std::wstring cacheKey, exe, packageFamily;
+};
+
+template<class IconMap, class CacheMap, class InFlightSet>
+inline std::optional<FallbackArtworkJob> PickNextFallbackArtworkJob(const IconMap& icons, const CacheMap& cache, InFlightSet& inFlight, size_t maxInFlight)
+{
+    if (inFlight.size() >= maxInFlight)
+        return std::nullopt;
+    for (const auto& [k, ic] : icons) {
+        (void)k;
+        if (ic.image || ic.exe.empty() || ic.pid == 0)
+            continue;
+        const std::wstring cacheKey = ic.exe + L"\n" + ic.packageFamily;
+        if (ic.fallbackAttemptedKey == cacheKey || cache.contains(cacheKey))
+            continue;
+        if (inFlight.insert(cacheKey).second)
+            return FallbackArtworkJob{cacheKey, ic.exe, ic.packageFamily};
+    }
+    return std::nullopt;
+}
+
+template<class IconMap, class CacheMap, class OrderDeque, class InFlightSet, class ImagePtr>
+inline bool CompleteFallbackArtworkJob(IconMap& icons, CacheMap& cache, OrderDeque& order, InFlightSet& inFlight, size_t maxCache,
+                                       const FallbackArtworkJob& job, const ImagePtr& resolved, uint64_t& nextImage, uint64_t imageBase)
+{
+    inFlight.erase(job.cacheKey);
+    if (auto [it, fresh] = cache.emplace(job.cacheKey, resolved); !fresh)
+        it->second = resolved;
+    else if (order.push_back(job.cacheKey), order.size() > maxCache)
+        cache.erase(order.front()), order.pop_front();
+    bool updated = false;
+    for (auto& [k, ic] : icons) {
+        (void)k;
+        if (ic.exe != job.exe || ic.packageFamily != job.packageFamily)
+            continue;
+        ic.fallbackAttemptedKey = job.cacheKey;
+        if (resolved && !ic.image)
+            ic.image = resolved, ic.imageVersion = imageBase + ++nextImage, ic.imageIsFallback = true, updated = true;
+    }
+    return updated;
+}
+
+template<class IconT, class CacheMap, class InFlightSet> inline std::optional<FallbackArtworkJob>
+ApplyFallbackCacheOrEnqueue(IconT& icon, const CacheMap& cache, InFlightSet& inFlight, size_t maxInFlight, uint64_t& nextImage, uint64_t imageBase)
+{
+    if (icon.image || icon.exe.empty() || icon.pid == 0)
+        return std::nullopt;
+    const std::wstring cacheKey = icon.exe + L"\n" + icon.packageFamily;
+    if (icon.fallbackAttemptedKey == cacheKey)
+        return std::nullopt;
+    if (auto fb = cache.find(cacheKey); fb != cache.end()) {
+        icon.fallbackAttemptedKey = cacheKey;
+        if (fb->second)
+            icon.image = fb->second, icon.imageVersion = imageBase + ++nextImage, icon.imageIsFallback = true;
+        return std::nullopt;
+    }
+    if (inFlight.size() < maxInFlight && inFlight.insert(cacheKey).second)
+        return FallbackArtworkJob{cacheKey, icon.exe, icon.packageFamily};
+    return std::nullopt;
+}
+
+inline const wchar_t* TrayMsgName(DWORD message)
+{
+    return message == NIM_ADD        ? L"add" :
+           message == NIM_MODIFY     ? L"modify" :
+           message == NIM_DELETE     ? L"delete" :
+           message == NIM_SETFOCUS   ? L"focus" :
+           message == NIM_SETVERSION ? L"version" :
+                                       L"?";
+}
+
+inline const wchar_t* TrayActionName(tray::HostAction action)
+{
+    return action == tray::HostAction::Left               ? L"click" :
+           action == tray::HostAction::Right              ? L"right click" :
+           action == tray::HostAction::Middle             ? L"middle click" :
+           action == tray::HostAction::Double             ? L"double click" :
+           action == tray::HostAction::DoubleContinuation ? L"second click" :
+           action == tray::HostAction::Open               ? L"open" :
+                                                            L"hover";
+}
+
+template<class IconMap> inline std::vector<HostIcon> SortedHostIcons(const IconMap& icons)
+{
+    std::vector<HostIcon> out;
+    out.reserve(icons.size());
+    for (const auto& [key, icon] : icons)
+        out.push_back(icon);
+    std::ranges::sort(out, [](const HostIcon& a, const HostIcon& b) { return a.added < b.added; });
+    return out;
+}
+
+template<class IconMap> inline std::vector<std::wstring> CollectFlashingExes(const IconMap& icons, ULONGLONG now)
+{
+    std::vector<std::wstring> out;
+    for (const auto& [key, icon] : icons)
+        if (icon.flash.until > now && !icon.exe.empty())
+            out.push_back(icon.exe);
+    return out;
+}
+
+template<class IconMap> inline std::vector<FlashingTrayIcon> CollectFlashingIcons(const IconMap& icons, ULONGLONG now)
+{
+    std::vector<FlashingTrayIcon> out;
+    for (const auto& [key, icon] : icons)
+        if (icon.flash.until > now && (!icon.exe.empty() || icon.pid != 0))
+            out.push_back({key, icon.exe, icon.tip, icon.pid, icon.hwnd});
+    return out;
+}
+
+} // namespace tray
 
 class TrayHost {
 public:
@@ -274,6 +447,18 @@ private:
     void Prune();
     void LogList();
     void Popup(bool open);
+    using ArtworkJob = tray::FallbackArtworkJob;
+    static constexpr size_t kMaxFallbackCache = 128;
+    static constexpr size_t kMaxArtworkQueue = 64;
+    void QueueArtwork(ArtworkJob job);
+    void ArtworkWorker();
+    void NotifyIcons() const
+    {
+        if (onIconsChange_)
+            onIconsChange_();
+        else if (notify_)
+            PostMessageW(notify_, msg_, 0, 0);
+    }
 
     HWND notify_;
     UINT msg_;
@@ -302,6 +487,14 @@ private:
     bool loggedState_ = false;
     TrayHostYieldReason lastLoggedReason_ = TrayHostYieldReason::None;
     bool loggedRefusedForward_ = false;
+    std::map<std::wstring, std::shared_ptr<const IconImage>> fallbackCache_;
+    std::deque<std::wstring> fallbackOrder_;
+    std::unordered_set<std::wstring> fallbackInFlight_;
+    std::mutex artworkMutex_;
+    std::condition_variable artworkCv_;
+    std::deque<ArtworkJob> artworkQueue_;
+    bool artworkStop_ = false;
+    std::thread artworkThread_;
 };
 
 } // namespace atrium

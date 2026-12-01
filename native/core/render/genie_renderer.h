@@ -72,6 +72,10 @@ struct GenieSceneSnapshot {
     RECT overlayBounds{};
     std::vector<RECT> cutoutRects;
     std::vector<GenieFlightDraw> flights;
+    // With no flights: pictures a flight is about to use (the window under the pointer near its caption
+    // buttons). Their textures and the overlay's swap chain are made ready, nothing is drawn, so a minimize
+    // from the window's own button costs one draw and one present.
+    std::vector<GenieFlightDraw> primes;
 };
 
 constexpr UINT WM_GENIE_FRAME_PRESENTED = WM_APP + 0x44;
@@ -173,6 +177,7 @@ private:
     bool EnsureSurface(HWND overlayHwnd, int width, int height, bool& surfaceLost);
     ID3D11ShaderResourceView* LookupOrUploadTexture(uint64_t pictureId, const IconImage& image);
     RenderResult RenderIdle(const GenieSceneSnapshot& scene, double nowMs);
+    RenderResult RenderPrime(const GenieSceneSnapshot& scene);
     void BindFramePipeline(ID3D11RenderTargetView* rtv, int width, int height, bool clearTarget);
     bool DrawFlight(const GenieFlightDraw& f, const GenieFlightEval& ev, const RECT& overlayBounds, const GenieCutoutPack& cutouts, bool& drewFlight,
                     bool& deviceLost);

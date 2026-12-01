@@ -680,12 +680,13 @@ void CheckWidgetStacking()
     Require(ComputeWidgetStackPlan({bar, tiny, progman}, mon1, progman.hwnd, false, false).lowestApp == nullptr, "tiny untitled ignored");
     tiny.hasTitle = true;
     Require(ComputeWidgetStackPlan({bar, tiny, progman}, mon1, progman.hwnd, false, false).after == tiny.hwnd, "tiny titled counted");
+    const std::vector<HWND> barOnly{bar.hwnd};
     p = ComputeWidgetStackPlan({bar, progman, bambu}, mon1, progman.hwnd, false, false);
-    Require(p.showDesktop && p.after == HWND_TOP, "Win+D Progman fg lifts on smaller monitor");
+    Require(p.showDesktop && p.topmostFloor && p.after == HWND_TOP && p.topmostAnchors == barOnly, "Win+D Progman fg lifts on smaller monitor");
     p = ComputeWidgetStackPlan({bar, defViewW, bambu}, mon1, defViewW.hwnd, false, false);
-    Require(p.showDesktop && p.after == HWND_TOP, "Win+D DefView WorkerW fg lifts on smaller monitor");
+    Require(p.showDesktop && p.topmostFloor && p.after == HWND_TOP && p.topmostAnchors == barOnly, "Win+D DefView WorkerW fg lifts on smaller monitor");
     p = ComputeWidgetStackPlan({bar, progman, bambu}, mon1, widget.hwnd, true, true);
-    Require(p.showDesktop && p.after == HWND_TOP, "wasShowDesktop kept while fg is ours");
+    Require(p.showDesktop && p.topmostFloor && p.after == HWND_TOP && p.topmostAnchors == barOnly, "wasShowDesktop kept while fg is ours");
     Require(!ComputeWidgetStackPlan({bar, progman, bambu}, mon1, bambu.hwnd, false, true).showDesktop, "wasShowDesktop exits on app");
     Require(!ComputeWidgetStackPlan({bar, progman, bambu}, mon1, menu.hwnd, true, false).showDesktop, "Explorer restart race");
     Require(ComputeWidgetStackPlan({bar, progman}, mon1, progman.hwnd, false, false).after == HWND_TOP, "only topmost above desktop");
@@ -693,6 +694,81 @@ void CheckWidgetStacking()
     Require(ComputeWidgetStackPlan({bar, widget}, mon1, nullptr, false, false).after == HWND_BOTTOM, "no host no app -> HWND_BOTTOM");
     const StackWindow appMon2 = MakeStackWin(10, L"OtherMonApp", mon2);
     Require(!ComputeWidgetStackPlan({bar, appMon2, progman}, mon1, appMon2.hwnd, false, false).lowestApp, "two monitors independent");
+}
+
+void CheckWidgetStacking251()
+{
+    const RECT mon1{0, 0, 2560, 1440}, mon2{2560, 0, 6400, 2160}, both{0, 0, 6400, 2160};
+    const StackWindow bar = MakeStackWin(1, L"AtriumBar", mon1, false, true), bambu = MakeStackWin(3, L"BambuStudio", mon1);
+    const StackWindow aux = MakeStackWin(4, L"WorkerW", mon1, false), progmanNoDefView = MakeStackWin(2, L"Progman", both, false);
+    const StackWindow tray = MakeStackWin(22, L"Shell_TrayWnd", mon1, false, true), chrome = MakeStackWin(23, L"Chrome_WidgetWin_1", mon1);
+    const StackWindow appMon2 = MakeStackWin(10, L"OtherMonApp", mon2);
+    StackWindow progmanDefView = MakeStackWin(20, L"Progman", both, false), defViewW = MakeStackWin(5, L"WorkerW", both, false);
+    progmanDefView.hasDefView = defViewW.hasDefView = true;
+    StackWindow widget = MakeStackWin(7, L"AtriumWidget", mon1, false, true), sentinel{reinterpret_cast<HWND>(21), L"AtriumWidgetsLayerHelper", {}};
+    widget.ours = widget.widget = sentinel.sentinel = true;
+    const std::vector<HWND> barOnly{bar.hwnd};
+
+    // 1. Win11 25H2 Win+D all apps minimized (#251): sentinel detects raised desktop regardless of fg.
+    auto checkWinD = [&](HWND fg, bool ours, const char* msg) {
+        const auto p = ComputeWidgetStackPlan({bar, progmanDefView, sentinel}, mon1, fg, ours, false);
+        Require(p.desktopRaised && p.showDesktop && p.topmostFloor && p.topmostAnchors == barOnly, msg);
+    };
+    checkWinD(progmanDefView.hwnd, false, "#251 Win+D fg=Progman");
+    checkWinD(tray.hwnd, false, "#251 Win+D fg=Shell_TrayWnd");
+    checkWinD(nullptr, false, "#251 Win+D fg=null");
+    checkWinD(widget.hwnd, true, "#251 Win+D fg=widget");
+    // 2-5. Normal w/ sentinel, 23H2 split WorkerW, app opens above raised desktop, exit transition race.
+    auto p = ComputeWidgetStackPlan({bar, sentinel, progmanDefView}, mon1, progmanDefView.hwnd, false, false);
+    Require(!p.desktopRaised && !p.showDesktop && !p.topmostFloor && p.after == HWND_TOP, "normal no apps with sentinel above desktop");
+    p = ComputeWidgetStackPlan({bar, defViewW, bambu, sentinel, aux, progmanNoDefView}, mon1, defViewW.hwnd, false, false);
+    Require(p.desktopHost == defViewW.hwnd && p.desktopRaised && p.showDesktop && p.topmostFloor, "23H2 split WorkerW DefView first");
+    p = ComputeWidgetStackPlan({bar, progmanNoDefView, defViewW, bambu, sentinel}, mon1, defViewW.hwnd, false, false);
+    Require(p.desktopHost == defViewW.hwnd && p.desktopRaised && p.showDesktop && p.topmostFloor, "23H2 split WorkerW Progman before DefView");
+    p = ComputeWidgetStackPlan({bar, chrome, progmanDefView, bambu, sentinel}, mon1, chrome.hwnd, false, true);
+    Require(p.desktopRaised && !p.showDesktop && !p.topmostFloor && p.after == chrome.hwnd, "app opens above raised desktop");
+    p = ComputeWidgetStackPlan({bar, progmanDefView, bambu, sentinel}, mon1, bambu.hwnd, false, true);
+    Require(p.desktopRaised && !p.showDesktop && !p.topmostFloor && p.after == bambu.hwnd, "exit race fg app below raised desktop");
+    // 6-8. topmostAnchors order/filter, multi-monitor Win+D, the anchor is whatever is right above the desktop.
+    const StackWindow uiAccessWin = MakeStackWin(30, L"UIAccess", mon1, false, true), barInput = MakeStackWin(32, L"AtriumBar", mon1, false, true);
+    const StackWindow pipWin = MakeStackWin(33, L"PiP", mon1, false, true);
+    StackWindow barVisual = MakeStackWin(31, L"AtriumBarVisual", mon1, false, true), cloakedTop = MakeStackWin(34, L"CloakedTop", mon1, false, true);
+    StackWindow hiddenTop = MakeStackWin(35, L"HiddenTop", mon1, false, true);
+    barVisual.clickThrough = cloakedTop.cloaked = true;
+    hiddenTop.visible = false;
+    p = ComputeWidgetStackPlan({uiAccessWin, barVisual, barInput, pipWin, cloakedTop, hiddenTop, widget, progmanDefView, sentinel}, mon1, progmanDefView.hwnd,
+                               false, false);
+    Require(p.topmostAnchors == std::vector<HWND>{pipWin.hwnd, barInput.hwnd, barVisual.hwnd, uiAccessWin.hwnd}, "topmostAnchors order and filter");
+    p = ComputeWidgetStackPlan({bar, appMon2, progmanDefView, sentinel}, mon1, appMon2.hwnd, false, false);
+    Require(!p.topmostFloor && p.after == appMon2.hwnd, "Win+D, fg an app on mon2: no topmost band, right above the desktop");
+    StackWindow iconicApp = MakeStackWin(40, L"IconicApp", mon1), toolWin = MakeStackWin(41, L"ToolWin", mon1, false);
+    iconicApp.iconic = toolWin.toolwindow = true;
+    p = ComputeWidgetStackPlan({bar, iconicApp, toolWin, aux, progmanDefView}, mon1, progmanDefView.hwnd, false, false);
+    Require(!p.desktopRaised && !p.showDesktop && p.after == aux.hwnd, "right above the desktop, whatever the window above it is");
+}
+
+// Minimizing / restoring windows: the widgets stay right above the desktop host, never over any window.
+void CheckWidgetStackingMinimize()
+{
+    const RECT mon1{0, 0, 2560, 1440};
+    const StackWindow bar = MakeStackWin(1, L"AtriumBar", mon1, false, true);
+    StackWindow progman = MakeStackWin(20, L"Progman", mon1, false), sentinel{reinterpret_cast<HWND>(21), L"AtriumWidgetsLayerHelper", {}};
+    progman.hasDefView = sentinel.sentinel = true;
+    StackWindow chrome = MakeStackWin(23, L"Chrome_WidgetWin_1", mon1), tool = MakeStackWin(24, L"ToolApp", mon1), restoring = chrome;
+    StackWindow owned = MakeStackWin(25, L"OwnedApp", mon1), hiddenTop = MakeStackWin(26, L"HiddenTop", mon1, false, true);
+    tool.toolwindow = owned.owned = restoring.iconic = true;
+    hiddenTop.visible = false;
+
+    // Restoring from the strip: the foreground app is still iconic. Not Show desktop (log of 2026-11-30 11:37).
+    auto p = ComputeWidgetStackPlan({bar, progman, restoring, sentinel}, mon1, restoring.hwnd, false, true);
+    Require(!p.showDesktop && !p.topmostFloor && p.after == HWND_TOP, "restoring app in front: no topmost band");
+    p = ComputeWidgetStackPlan({bar, chrome, tool, sentinel, progman}, mon1, progman.hwnd, false, false);
+    Require(!p.topmostFloor && p.after == tool.hwnd, "tool window left on screen stays above the widgets");
+    p = ComputeWidgetStackPlan({bar, owned, sentinel, progman}, mon1, progman.hwnd, false, false);
+    Require(!p.topmostFloor && p.after == owned.hwnd, "owned window left on screen stays above the widgets");
+    // A hidden topmost window is never the anchor (the widget would become topmost).
+    p = ComputeWidgetStackPlan({hiddenTop, chrome, sentinel, progman}, mon1, chrome.hwnd, false, false);
+    Require(p.after == chrome.hwnd && p.aboveDesktop == std::vector<HWND>{chrome.hwnd}, "hidden topmost window ends the candidates");
 }
 } // namespace
 
@@ -713,6 +789,8 @@ int main(int argc, char** argv)
     CheckNotificationLayout();
     CheckNotificationQuietState();
     CheckWidgetStacking();
+    CheckWidgetStacking251();
+    CheckWidgetStackingMinimize();
     CheckNotificationWithdrawAndMerge();
     if (g_failed)
         return 1;

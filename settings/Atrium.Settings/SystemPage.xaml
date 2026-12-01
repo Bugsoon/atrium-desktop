@@ -43,6 +43,9 @@
                     <local:ToggleTile x:Name="HideTaskbarSwitch" Title="Hide the system taskbar" SwitchName="Hide the system taskbar"
                                       Toggled="OnHideTaskbarToggled"
                                       Note="Keep only the Atrium bar. Windows' taskbar returns when this is turned off or Atrium quits; system shortcuts such as the Windows key keep working." />
+                    <local:ToggleTile x:Name="KeepTaskbarWindowSwitch" Title="Keep the taskbar window" SwitchName="Keep the taskbar window"
+                                      Toggled="OnKeepTaskbarWindowToggled"
+                                      Note="Hide Windows' taskbar by making it transparent and click-through instead of hiding its window. Turn this on if floating tools such as an input method's status bar or a speed-up ball disappear while Atrium runs." />
                     <local:ToggleTile x:Name="PeekSwitch" Title="Peek at windows" SwitchName="Peek at windows"
                                       Toggled="OnPeekToggled"
                                       Note="Rest the pointer on a window's picture in the bar's preview to see that window where it is, with the other windows faded." />

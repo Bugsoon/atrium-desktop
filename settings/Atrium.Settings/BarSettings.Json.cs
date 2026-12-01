@@ -105,6 +105,7 @@ internal sealed partial class BarSettings
             ["stageScrollWrap"] = StageScrollWrap,
             ["widgetMaterial"] = WidgetMaterial,
             ["hideTaskbar"] = HideTaskbar,
+            ["hideTaskbarKeepWindow"] = HideTaskbarKeepWindow,
             ["genieMinimize"] = GenieMinimize,
             ["genieSpeed"] = GenieSpeed,
             ["windowPeek"] = WindowPeek,
@@ -238,6 +239,7 @@ internal sealed partial class BarSettings
         string widgetMaterial = Str("widgetMaterial", f.WidgetMaterial);
         s.WidgetMaterial = widgetMaterial is "dusk" or "color" ? widgetMaterial : "glass";
         s.HideTaskbar = Flag("hideTaskbar", f.HideTaskbar);
+        s.HideTaskbarKeepWindow = Flag("hideTaskbarKeepWindow", f.HideTaskbarKeepWindow);
         s.GenieMinimize = Flag("genieMinimize", f.GenieMinimize);
         s.GenieSpeed = NormalizeGenieSpeed(Str("genieSpeed", f.GenieSpeed));
         s.WindowPeek = Flag("windowPeek", f.WindowPeek);

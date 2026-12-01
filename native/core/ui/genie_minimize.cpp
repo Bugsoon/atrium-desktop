@@ -2,12 +2,12 @@
 
 #include "clock.h"
 #include "log.h"
-#include "shell/games.h"
 #include "ui/genie_minimize_helpers.h"
 
 #include <dwmapi.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string>
 
@@ -20,8 +20,9 @@ namespace {
 constexpr UINT WM_GENIE_PICTURE = WM_APP + 0x5E, WM_GENIE_RESTORE = WM_APP + 0x5F;
 constexpr UINT_PTR kWatchTimer = 0x4751, kIdleTimer = 0x4752, kFreshTimer = 0x4753, kStateTimer = 0x4754, kHwIdleTimer = 0x4755;
 constexpr UINT kWatchMs = 300, kStateMs = 16, kIdleMs = 4000, kFreshMs = 180;
-constexpr ULONGLONG kDrawnMs = 700, kNearMs = 1500, kFarMs = 20000;
-constexpr int kLargeMax = 1600, kRows = 64;
+constexpr ULONGLONG kDrawnMs = 350, kNearMs = 1000, kFarMs = 8000;
+constexpr int kRows = 64;
+constexpr size_t kPictureBudget = 128ULL * 1024 * 1024; // pictures of windows not in front stay, for their caption-button minimize
 constexpr double kHoldMs = 90;
 constexpr wchar_t kOverlayClass[] = L"AtriumGenieOverlay";
 
@@ -31,6 +32,12 @@ void CALLBACK OnMinimizeStart(HWINEVENTHOOK, DWORD, HWND h, LONG object, LONG, D
 {
     if (object == OBJID_WINDOW && g_genie)
         g_genie->Minimizing(h);
+}
+
+void CALLBACK OnForeground(HWINEVENTHOOK, DWORD, HWND, LONG object, LONG, DWORD, DWORD)
+{
+    if (object == OBJID_WINDOW && g_genie)
+        g_genie->Foreground();
 }
 
 } // namespace
@@ -74,6 +81,7 @@ GenieMinimize::GenieMinimize(HINSTANCE instance, std::function<std::optional<REC
       target_(std::move(target)),
       skip_(std::move(skip))
 {
+    pictureCache_.SetMaxBytes(kPictureBudget);
     surface_.SetGlassless(true);
     surface_.SetRegionNone(); // over everything and out of the way until something pours
     surface_.paint = [this](Canvas& c) { Paint(c); };
@@ -208,7 +216,11 @@ void GenieMinimize::Shutdown()
         g_genie = nullptr;
     if (hook_)
         UnhookWinEvent(hook_);
-    hook_ = nullptr;
+    if (fgHook_)
+        UnhookWinEvent(fgHook_);
+    hook_ = fgHook_ = nullptr;
+    primed_ = nullptr;
+    primedPicture_ = 0;
     KillTimer(surface_.Hwnd(), kWatchTimer);
     KillTimer(surface_.Hwnd(), kIdleTimer);
     RunPending();
@@ -239,6 +251,8 @@ void GenieMinimize::SetEnabled(bool on)
         g_genie = this;
         hook_ = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, nullptr, OnMinimizeStart, 0, 0,
                                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        fgHook_ =
+            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         SetTimer(surface_.Hwnd(), kWatchTimer, kWatchMs, nullptr);
     } else {
         Shutdown();
@@ -273,7 +287,7 @@ void GenieMinimize::Release(HWND window, bool restoreTransitions)
 
 void GenieMinimize::Hold(HWND window)
 {
-    if (window == held_)
+    if (window == held_ && (!window || transitionLeases_.Contains(window)))
         return;
     Release(held_, !held_ || !(skip_ && skip_(held_)));
     if (window && IsWindow(window)) {
@@ -336,7 +350,7 @@ void GenieMinimize::Watch()
     DWORD pid = 0;
     if (root)
         GetWindowThreadProcessId(root, &pid);
-    if (pid == GetCurrentProcessId() || !Minimizable(root) || (skip_ && skip_(root)) || IsGameWindow(root))
+    if (pid == GetCurrentProcessId() || !Minimizable(root) || (skip_ && skip_(root)))
         root = nullptr;
     const ULONGLONG now = GetTickCount64();
     if (root != front_) {
@@ -351,12 +365,14 @@ void GenieMinimize::Watch()
     };
     std::erase_if(pictureMeta_, [&](const auto& kv) {
         const HWND h = kv.first;
-        if ((h != root && !IsWindow(h)) || (h != root && h != pending_ && !IsIconic(h) && !inFlight(h))) {
+        if (h != root && !inFlight(h) && (!IsWindow(h) || (IsIconic(h) && !kv.second.poured && h != pending_))) {
             pictureCache_.Erase(h);
             return true;
         }
         return false;
     });
+    if (primed_ && (primed_ != root || now > primedUntil_))
+        Unprime();
     if (!root)
         return;
     WindowSnapshotKey key{};
@@ -364,26 +380,89 @@ void GenieMinimize::Watch()
         return;
     PictureMeta& meta = EnsureProcessMeta(root, key);
     meta.frame = Frame(root);
+    meta.poured = false;
+    // Held (Windows' own animation off) only with a picture of the window as it is now: a stale one of
+    // another size would pour the wrong shape, so Windows animates that one while a new picture is taken.
     const WindowPictureCache::Entry* cached = pictureCache_.Find(root, key.pid, key.creationTime);
-    if (cached && cached->picture && cached->picture->ok && target_ && target_(root))
+    const bool fits = cached && cached->picture && cached->picture->ok && SameSize(cached->frame, meta.frame);
+    if (fits && target_ && target_(root))
         Hold(root);
+    else if (held_ == root && !HasActiveHardwareMinimize(root))
+        Release(root);
     POINT pt{};
     GetCursorPos(&pt);
     const float s = float(GetDpiForWindow(root)) / 96.f;
     const RECT& r = meta.frame;
     const bool atButtons = PtInRect(&r, pt) && pt.y < r.top + LONG(56 * s) && pt.x > r.right - LONG(200 * s);
-    if (atButtons && held_ == root)
+    if (atButtons && held_ == root) {
         Arm(r);
-    if (now - frontSince_ < kDrawnMs || now - meta.taken < (atButtons ? kNearMs : kFarMs))
+        Prime(root);
+    }
+    if (now - frontSince_ < kDrawnMs || (fits && now - meta.taken < (atButtons ? kNearMs : kFarMs)) || (!fits && now - meta.taken < kDrawnMs))
         return;
     meta.taken = now;
-    snapshots_.Request(root, 64, 64, 0, kLargeMax);
+    snapshots_.Request(root, 64, 64, 0, LargePictureMax(root));
+}
+
+void GenieMinimize::PlaceOverlay(const RECT& bounds)
+{
+    HWND zAnchor = hardwareHost_ ? hardwareHost_->OverlayAnchorHwnd() : nullptr;
+    if (hwOverlay_)
+        SetWindowPos(hwOverlay_, (zAnchor && IsWindowVisible(zAnchor)) ? zAnchor : HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left,
+                     bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void GenieMinimize::Prime(HWND window)
+{
+    if (!hardwareHost_ || !hwFlights_.empty())
+        return;
+    const std::optional<CachedPictureHit> hit = LookupCachedPicture(window);
+    const std::optional<RECT> to = target_ ? target_(window) : std::nullopt;
+    if (!hit || !to || CoversMonitor(hit->frame))
+        return;
+    const std::array<HardwareFlight, 1> probe{HardwareFlight{0, hit->pictureId, hit->picture, hit->frame, *to, window}};
+    const RECT bounds = CollectFlightBounds(probe, RECT{});
+    primedUntil_ = GetTickCount64() + kIdleMs;
+    if (primed_ == window && primedPicture_ == hit->pictureId && EqualRect(&primedBounds_, &bounds))
+        return;
+    EnsureOverlayWindow();
+    if (!hwOverlay_ || IsRectEmpty(&bounds))
+        return;
+    KillTimer(hwOverlay_, kHwIdleTimer);
+    PlaceOverlay(bounds);
+    primed_ = window;
+    primedPicture_ = hit->pictureId;
+    primedBounds_ = bounds;
+    GenieSceneSnapshot scene{0, hardwareEpoch_, hwOverlay_, bounds, {}};
+    scene.primes.push_back(GenieFlightDraw{0, hit->pictureId, std::shared_ptr<const IconImage>(hit->picture, &hit->picture->image), hit->picture->width,
+                                           hit->picture->height, kPicturePad, hit->frame, *to, GenieFlightPhase::CoverWait});
+    hardwareHost_->SubmitGenieFlights(std::move(scene));
+}
+
+void GenieMinimize::Unprime()
+{
+    primed_ = nullptr;
+    primedPicture_ = 0;
+    if (hwFlights_.empty())
+        PublishHardwareFlights();
 }
 
 void GenieMinimize::Minimizing(HWND window)
 {
-    if (!enabled_ || window != held_)
+    if (!enabled_)
         return;
+    if (window != held_) {
+        // Windows animates it (not held yet): its picture, taken in front, stays for its restore. Others
+        // going down (Stage Manager's, Win+D) are not the user's minimize and are not logged.
+        const auto meta = window == front_ ? pictureMeta_.find(window) : pictureMeta_.end();
+        if (meta == pictureMeta_.end())
+            return;
+        meta->second.poured = true;
+        const WindowPictureCache::Entry* e = pictureCache_.Find(window, meta->second.key.pid, meta->second.key.creationTime);
+        Log(L"genie: %p went down not held (picture %d, same size %d, icon %d, other owner %d)", window, e != nullptr,
+            e && SameSize(e->frame, meta->second.frame), target_ && target_(window).has_value(), skip_ && skip_(window));
+        return;
+    }
     if (skip_ && skip_(window)) {
         Release(window, false);
         front_ = nullptr;
@@ -403,6 +482,7 @@ void GenieMinimize::Minimizing(HWND window)
         Log(L"genie: %p went down without it (picture %d, icon %d)", window, hit.has_value(), to.has_value());
         return;
     }
+    pictureMeta_[window].poured = true;
     if (hardwareHost_) {
         LaunchHardwareFlight(window, *hit, *to, nullptr, false, false);
         return;
@@ -424,7 +504,7 @@ bool GenieMinimize::Minimize(HWND window, std::function<void()> minimize)
     Arm(meta.frame);
     pending_ = window;
     pendingMinimize_ = std::move(minimize);
-    snapshots_.Request(window, 64, 64, 0, kLargeMax, true);
+    snapshots_.Request(window, 64, 64, 0, LargePictureMax(window), true);
     SetTimer(surface_.Hwnd(), kFreshTimer, kFreshMs, nullptr);
     return true;
 }
@@ -443,6 +523,7 @@ void GenieMinimize::RunPending()
         minimize();
         return;
     }
+    pictureMeta_[window].poured = true;
     if (hardwareHost_) {
         eventMs_ = ClockMs();
         LaunchHardwareFlight(window, *hit, *to, std::move(minimize), false, true);
@@ -482,6 +563,8 @@ void GenieMinimize::LaunchHardwareFlight(HWND window, const CachedPictureHit& hi
         return;
 
     const double nowMs = ClockMs();
+    primed_ = nullptr;
+    primedPicture_ = 0;
     const uint64_t id =
         isRestore ? stateMachine_.BeginRestore(window, nowMs, std::move(cb)) : stateMachine_.BeginMinimize(window, nowMs, std::move(cb), waitForCover);
     hwFlights_.push_back(HardwareFlight{id, hit.pictureId, hit.picture, hit.frame, to, window, isRestore, false, false, nowMs, flightMs_, dissolveMs_});
@@ -503,11 +586,7 @@ void GenieMinimize::PublishHardwareFlights()
             SetTimer(hwOverlay_, kHwIdleTimer, kIdleMs, nullptr);
         return;
     }
-    if (hwOverlay_) {
-        HWND zAnchor = hardwareHost_->OverlayAnchorHwnd();
-        SetWindowPos(hwOverlay_, (zAnchor && IsWindowVisible(zAnchor)) ? zAnchor : HWND_TOPMOST, bounds.left, bounds.top, bounds.right - bounds.left,
-                     bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
+    PlaceOverlay(bounds);
 
     const std::vector<GenieFlightFrame> frames = stateMachine_.ActiveFrames();
     GenieSceneSnapshot scene{0, hardwareEpoch_, hwOverlay_, bounds, {}};

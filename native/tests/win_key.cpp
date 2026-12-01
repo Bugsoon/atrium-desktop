@@ -21,8 +21,8 @@ int main()
 {
     bool ok = true;
     WinKeyState s;
-    auto key = [&](DWORD vk, bool down, bool winDown, bool elevated = false, bool modified = false, bool injected = false, bool alone = true,
-                   bool numbers = true) { return StepWinKey(s, vk, down, winDown, elevated, modified, injected, alone, numbers); };
+    auto key = [&](DWORD vk, bool down, bool winDown, bool passThrough = false, bool modified = false, bool injected = false, bool alone = true,
+                   bool numbers = true) { return StepWinKey(s, vk, down, winDown, passThrough, modified, injected, alone, numbers); };
     auto passed = [](WinKeyAction action) { return !action.swallow && !action.notify && !action.maskRelease; };
 
     ok &= Check(passed(key(VK_LWIN, true, false)) && s.key == VK_LWIN, "physical Win down passes");
@@ -76,6 +76,14 @@ int main()
         Check(!IsHigherIntegrityRid(SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_HIGH_RID), "same high integrity is not higher (UAC off / elevated Atrium)");
     ok &= Check(IsHigherIntegrityRid(SECURITY_MANDATORY_MEDIUM_RID, SECURITY_MANDATORY_HIGH_RID), "high integrity is higher than medium");
     ok &= Check(IsHigherIntegrityRid(SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_SYSTEM_RID), "system integrity is higher than high");
+    s = {};
+    ok &= Check(passed(key(VK_LWIN, true, false, true)), "passThrough Win down passes");
+    a = key(VK_LWIN, false, true, true);
+    ok &= Check(!a.notify && !a.maskRelease && !a.swallow, "passThrough solo Win tap passes through without opening Atrium Start");
+    for (const wchar_t* name : {L"StartMenuExperienceHost.exe", L"startmenuexperiencehost.exe", L"SearchHost.exe", L"SearchApp.exe", L"SearchUI.exe"})
+        ok &= Check(IsSystemStartMenuProcessName(name), "recognizes system Start menu host process name");
+    for (const wchar_t* name : {L"ShellExperienceHost.exe", L"explorer.exe", L"Atrium.exe", L""})
+        ok &= Check(!IsSystemStartMenuProcessName(name), "does not misclassify non-Start-menu process name");
     ok &= Check(!IsHigherIntegrityRid(SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_MEDIUM_RID), "medium integrity is not higher than high");
     if (!ok)
         return 1;

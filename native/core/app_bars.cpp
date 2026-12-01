@@ -63,7 +63,7 @@ void ApplyImeSettings(const Settings& s)
 
 void ApplyNotificationSources(const Settings& s, bool badgesChanged)
 {
-    const bool toasts = s.notifyListener || s.notifyQQ || s.notifyWeChat || s.notifyFeishu || s.notifyWeCom || s.notifyDingTalk;
+    const bool toasts = s.notifyListener || s.notifyQQ;
     if (s.bar && toasts && !g_app.listener)
         g_app.listener = std::make_unique<NotificationListener>(g_app.host, WM_NOTICE);
     else if (!(s.bar && toasts) && g_app.listener)
@@ -93,7 +93,8 @@ void ApplyDesktopAndSystemSettings(const Settings& s)
 {
     const HMONITOR desktop = ResolveDisplay(ConnectedDisplays(), s.desktopDisplay);
     g_app.widgets->SetMonitor(desktop);
-    g_app.widgets->SetOnRight(s.stageManager ? !s.stageOnRight : s.widgetsOnRight);
+    g_app.widgets->SetOnRight(s.widgetsOnRight);
+    g_app.widgets->SetStageSide(s.stageManager ? (s.stageOnRight ? 1 : -1) : 0);
     g_app.stage->SetMonitor(desktop), g_app.stage->SetOnRight(s.stageOnRight), g_app.stage->SetAutoHide(s.stageAutoHide);
     g_app.stage->SetMinimizeToStrip(s.stageMinimize), g_app.stage->SetDragMerge(s.stageDragMerge);
     g_app.stage->SetExcluded(s.stageExcluded), SetUserGames(s.stageExcluded);
@@ -129,6 +130,7 @@ void ApplyDesktopAndSystemSettings(const Settings& s)
         Log(L"core: remote-control mode %s", s.remoteVisible ? L"on: Atrium shows in every capture, the glass shows the wallpaper" : L"off");
     }
     if (g_app.chrome) {
+        g_app.chrome->SetTaskbarClear(s.hideTaskbarKeepWindow);
         g_app.chrome->SetTaskbarHidden(s.bar && s.hideTaskbar);
         g_app.chrome->SetBannersHidden(s.bar && s.hideBanners);
         if ((s.bar && (s.hideTaskbar || s.hideBanners)) || s.trayHost)

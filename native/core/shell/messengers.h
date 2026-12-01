@@ -16,6 +16,7 @@
 #include <cwctype>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -182,4 +183,45 @@ struct MessengerSourceMeta {
     std::wstring program;
     std::wstring hostKey;
 };
+
+struct NoticeSourceSettings {
+    bool bar = true;
+    bool notifyListener = false;
+    bool notifyWeChat = false;
+    bool notifyQQ = false;
+    bool notifyFeishu = false;
+    bool notifyWeCom = false;
+    bool notifyDingTalk = false;
+};
+
+// Returns whether a messenger's own notification toggle (or Other apps for None) is on.
+inline bool MessengerEnabled(Messenger m, const NoticeSourceSettings& s)
+{
+    switch (m) {
+    case Messenger::WeChat: return s.notifyWeChat;
+    case Messenger::QQ: return s.notifyQQ;
+    case Messenger::Feishu: return s.notifyFeishu;
+    case Messenger::WeCom: return s.notifyWeCom;
+    case Messenger::DingTalk: return s.notifyDingTalk;
+    default: return s.notifyListener;
+    }
+}
+
+// Gates incoming cards by source and resolved messenger without cross-source leakage.
+inline bool NoticeSourceEnabled(std::wstring_view source, Messenger messenger, const NoticeSourceSettings& s)
+{
+    if (source == L"atrium")
+        return s.bar;
+    if (source == L"windows") {
+        if (messenger == Messenger::QQ)
+            return s.notifyQQ;
+        if (messenger != Messenger::None)
+            return s.notifyListener && MessengerEnabled(messenger, s);
+        return s.notifyListener;
+    }
+    for (int i = 0; i < int(Messenger::Count); ++i)
+        if (source == InfoOf(Messenger(i)).key)
+            return MessengerEnabled(Messenger(i), s);
+    return messenger != Messenger::None ? MessengerEnabled(messenger, s) : true;
+}
 } // namespace atrium

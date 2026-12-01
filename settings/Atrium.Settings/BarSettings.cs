@@ -135,6 +135,7 @@ internal sealed partial class BarSettings
     public List<string> StageExcluded { get; set; } = [.. StageExcludedDefaults];
     public string WidgetMaterial { get; set; } = "glass"; // glass (the bar's) | dusk (dimmed glass, white ink) | color (their own faces)
     public bool HideTaskbar { get; set; } = true;      // the system taskbar is hidden while Atrium runs
+    public bool HideTaskbarKeepWindow { get; set; }    // hidden by an empty window region, the window kept visible
     public bool GenieMinimize { get; set; }            // windows minimize into their bar icon with the genie effect
     public string GenieSpeed { get; set; } = "normal"; // fastest | fast | normal | slow
     public bool WindowPeek { get; set; } = true;       // resting on a window's picture in the bar's preview shows that window, the others veiled
@@ -229,7 +230,7 @@ internal sealed partial class BarSettings
         StageScrollWrap == o.StageScrollWrap &&
         StageAvoid == o.StageAvoid &&
         StageExcluded.SequenceEqual(o.StageExcluded, StringComparer.OrdinalIgnoreCase) && WidgetMaterial == o.WidgetMaterial &&
-        HideTaskbar == o.HideTaskbar && GenieMinimize == o.GenieMinimize && GenieSpeed == o.GenieSpeed &&
+        HideTaskbar == o.HideTaskbar && HideTaskbarKeepWindow == o.HideTaskbarKeepWindow && GenieMinimize == o.GenieMinimize && GenieSpeed == o.GenieSpeed &&
         WindowPeek == o.WindowPeek && HideBanners == o.HideBanners &&
         RemoteVisible == o.RemoteVisible &&
         WinKeyStart == o.WinKeyStart && WinNumbers == o.WinNumbers &&

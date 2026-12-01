@@ -5,9 +5,11 @@
 // (DWMWA_TRANSITIONS_FORCEDISABLED), once a picture of it is at hand, and back on as soon as it is down,
 // so restoring it some other way is Windows' own. A minimized window has nothing to show: the picture is
 // kept fresh while it is in front (often while the pointer is near its caption buttons, where a minimize
-// comes from), as Stage Manager keeps its pictures; the bar's own click takes a fresh one first. The
-// effect's layer is on screen, empty and click-through, before a minimize can come, so the first frame
-// is there as the window goes. Windows Stage Manager flies itself are left to it.
+// comes from), at its monitor's resolution, as Stage Manager keeps its pictures; pictures of windows
+// behind stay (a byte-bounded cache) so one brought back to front is held at once, if its picture still
+// has its size. The bar's own click takes a fresh one first. With the pointer near the caption buttons the
+// effect's layer is on screen, empty and click-through, its swap chain and the picture already on the GPU,
+// so the first frame is there as the window goes. Windows Stage Manager flies itself are left to it.
 #pragma once
 
 #include "render/genie_mesh.h"
@@ -138,6 +140,11 @@ public:
     void SetEnabled(bool on);
     void SetTiming(double flightMs, double dissolveMs);
     void Minimizing(HWND window); // EVENT_SYSTEM_MINIMIZESTART
+    void Foreground() // EVENT_SYSTEM_FOREGROUND: the new front window held at once, not on the next watch
+    {
+        if (enabled_)
+            Watch();
+    }
     // The bar's click (TaskModel::SetWindowSteps): `minimize` runs once a fresh picture of the window is at
     // hand; `restore` runs when the window has poured back out of its icon. False: not for the genie.
     bool Minimize(HWND window, std::function<void()> minimize);
@@ -151,6 +158,7 @@ private:
         ULONGLONG taken = 0; // asked for or taken
         RECT frame{};        // where the window was, screen px
         uint64_t pictureId = 0;
+        bool poured = false; // went down in front (into its icon or not; else a picture of it minimized is dropped)
     };
     struct CachedPictureHit {
         std::shared_ptr<const WindowPicture> picture;
@@ -196,6 +204,9 @@ private:
     RECT FlightBounds(const RECT& fallback) const;
     RECT HardwareFlightBounds() const;
     void Arm(const RECT& frame); // the layer on the flights' monitor(s), empty, for a while
+    void Prime(HWND window);     // hardware: its flight's layer, swap chain and picture ready on the GPU, for a while
+    void Unprime();
+    void PlaceOverlay(const RECT& bounds);
     void Shutdown();
     void Launch(Flight f);
     void LaunchHardwareFlight(HWND window, const CachedPictureHit& hit, const RECT& to, std::function<void()> cb, bool isRestore, bool waitForCover);
@@ -221,7 +232,7 @@ private:
     std::function<std::optional<RECT>(HWND)> target_;
     std::function<bool(HWND)> skip_;
     bool enabled_ = false;
-    HWINEVENTHOOK hook_ = nullptr;
+    HWINEVENTHOOK hook_ = nullptr, fgHook_ = nullptr;
     HWND front_ = nullptr, held_ = nullptr; // the window in front; the one whose animations are off
     ULONGLONG frontSince_ = 0;
     WindowPictureCache pictureCache_;
@@ -233,6 +244,10 @@ private:
     GenieFlightStateMachine stateMachine_;
     unsigned flightGen_ = 0;
     HWND pending_ = nullptr; // the bar's minimize, waiting for its picture
+    HWND primed_ = nullptr;  // Prime()d, until primedUntil_ (GetTickCount64)
+    uint64_t primedPicture_ = 0;
+    RECT primedBounds_{};
+    ULONGLONG primedUntil_ = 0;
     std::function<void()> pendingMinimize_;
     GenieTransitionLeases transitionLeases_;
     double flightMs_ = kGenieFlightMs;

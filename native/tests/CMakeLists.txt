@@ -123,7 +123,7 @@ add_test(NAME parsers COMMAND parsers_tests)
 
 add_executable(core_exit_tests core_exit.cpp)
 target_link_libraries(core_exit_tests PRIVATE atrium_core_lib)
-add_test(NAME core_exit COMMAND core_exit_tests)
+add_test(NAME core_exit COMMAND core_exit_tests --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/core_exit")
 set_tests_properties(core_exit PROPERTIES TIMEOUT 15)
 
 add_executable(bar_shutdown_tests bar_shutdown.cpp)
@@ -137,7 +137,7 @@ add_test(NAME persistence_recovery COMMAND persistence_recovery_tests)
 
 add_executable(settings_server_tests settings_server.cpp)
 target_link_libraries(settings_server_tests PRIVATE atrium_core_lib)
-add_test(NAME settings_server COMMAND settings_server_tests)
+add_test(NAME settings_server COMMAND settings_server_tests --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/settings_server")
 set_tests_properties(settings_server PROPERTIES TIMEOUT 20)
 
 add_executable(launchpad_model_tests launchpad_model.cpp)
@@ -239,7 +239,7 @@ add_test(NAME genie_mesh COMMAND genie_mesh_tests)
 
 add_executable(privilege_lifecycle_tests privilege_lifecycle.cpp)
 target_link_libraries(privilege_lifecycle_tests PRIVATE atrium_core_lib)
-add_test(NAME privilege_lifecycle COMMAND privilege_lifecycle_tests)
+add_test(NAME privilege_lifecycle COMMAND privilege_lifecycle_tests --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/privilege_lifecycle")
 set_tests_properties(privilege_lifecycle PROPERTIES TIMEOUT 20)
 
 add_executable(shell_launch_tests shell_launch.cpp)
@@ -248,18 +248,28 @@ add_test(NAME shell_launch COMMAND shell_launch_tests)
 
 add_executable(desktop_agent_tests desktop_agent.cpp)
 target_link_libraries(desktop_agent_tests PRIVATE atrium_core_lib)
-add_test(NAME desktop_agent COMMAND desktop_agent_tests)
+add_test(NAME desktop_agent COMMAND desktop_agent_tests --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/desktop_agent")
 set_tests_properties(desktop_agent PROPERTIES TIMEOUT 30)
 
 add_executable(desktop_agent_e2e_tests desktop_agent_e2e.cpp)
 target_link_libraries(desktop_agent_e2e_tests PRIVATE atrium_core_lib)
-add_test(NAME desktop_agent_e2e COMMAND desktop_agent_e2e_tests)
+add_test(NAME desktop_agent_e2e COMMAND desktop_agent_e2e_tests --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/desktop_agent_e2e")
 set_tests_properties(desktop_agent_e2e PROPERTIES TIMEOUT 30)
 
 add_executable(desktop_agent_races_tests desktop_agent_races.cpp)
 target_link_libraries(desktop_agent_races_tests PRIVATE atrium_core_lib)
-add_test(NAME desktop_agent_races COMMAND desktop_agent_races_tests)
+add_test(NAME desktop_agent_races COMMAND desktop_agent_races_tests --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/desktop_agent_races")
 set_tests_properties(desktop_agent_races PROPERTIES TIMEOUT 25)
+
+add_executable(desktop_agent_pipe_tests desktop_agent_pipe.cpp)
+target_link_libraries(desktop_agent_pipe_tests PRIVATE atrium_core_lib)
+add_test(NAME desktop_agent_pipe COMMAND desktop_agent_pipe_tests --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/desktop_agent_pipe")
+set_tests_properties(desktop_agent_pipe PROPERTIES TIMEOUT 30)
+
+add_executable(desktop_agent_sched_tests desktop_agent_sched.cpp)
+target_link_libraries(desktop_agent_sched_tests PRIVATE atrium_core_lib)
+add_test(NAME desktop_agent_sched COMMAND desktop_agent_sched_tests --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/desktop_agent_sched")
+set_tests_properties(desktop_agent_sched PROPERTIES TIMEOUT 30)
 
 add_executable(widget_filebox_tests widget_filebox.cpp)
 target_link_libraries(widget_filebox_tests PRIVATE atrium_core_lib)

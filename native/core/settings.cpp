@@ -128,6 +128,7 @@ void ReadModuleSettingsJson(const json::JsonObject& o, Settings& s)
     flag(L"stageCloseButton", s.stageCloseButton);
     flag(L"stageScrollWrap", s.stageScrollWrap);
     flag(L"hideTaskbar", s.hideTaskbar);
+    flag(L"hideTaskbarKeepWindow", s.hideTaskbarKeepWindow);
     flag(L"genieMinimize", s.genieMinimize);
     if (o.HasKey(L"genieSpeed") && o.GetNamedValue(L"genieSpeed").ValueType() == json::JsonValueType::String)
         s.genieSpeed = std::wstring(o.GetNamedString(L"genieSpeed"));
@@ -402,6 +403,7 @@ void WriteSystemJson(const json::JsonObject& o, const Settings& s)
     flag(L"stageScrollWrap", s.stageScrollWrap);
     WriteStringArrayJson(o, L"stageExcluded", s.stageExcluded);
     flag(L"hideTaskbar", s.hideTaskbar);
+    flag(L"hideTaskbarKeepWindow", s.hideTaskbarKeepWindow);
     flag(L"genieMinimize", s.genieMinimize);
     str(L"genieSpeed", s.genieSpeed);
     flag(L"windowPeek", s.windowPeek);

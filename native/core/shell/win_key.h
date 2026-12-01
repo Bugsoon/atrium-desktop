@@ -5,7 +5,10 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <string_view>
 
 namespace atrium {
 
@@ -21,13 +24,38 @@ struct WinKeyState {
     WinKeyUse use = WinKeyUse::Alone;
 };
 
+inline bool AsciiEqualIgnoreCase(std::wstring_view a, std::wstring_view b)
+{
+    if (a.size() != b.size())
+        return false;
+    auto lower = [](wchar_t c) { return (c >= L'A' && c <= L'Z') ? wchar_t(c + (L'a' - L'A')) : c; };
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (lower(a[i]) != lower(b[i]))
+            return false;
+    }
+    return true;
+}
+
+inline bool IsSystemStartMenuProcessName(std::wstring_view name)
+{
+    constexpr std::array<std::wstring_view, 4> kNames = {
+        L"StartMenuExperienceHost.exe",
+        L"SearchHost.exe",
+        L"SearchApp.exe",
+        L"SearchUI.exe",
+    };
+    return std::ranges::any_of(kNames, [name](std::wstring_view target) { return AsciiEqualIgnoreCase(name, target); });
+}
+
+bool IsSystemStartMenuWindow(HWND window);
+
 inline bool IsWindowsKey(DWORD vk) { return vk == VK_LWIN || vk == VK_RWIN; }
 
 // Ignore the current key-up when checking for stale state: the low-level hook
 // runs before Windows applies that event to its asynchronous key state.
 inline bool LostWindowsKey(const WinKeyState& s, DWORD vk, bool down, bool winAsyncDown) { return s.key != 0 && (vk != s.key || down) && !winAsyncDown; }
 
-inline WinKeyAction StepWinKey(WinKeyState& s, DWORD vk, bool down, bool winAsyncDown, bool elevated, bool modified, bool injected, bool alone, bool numbers)
+inline WinKeyAction StepWinKey(WinKeyState& s, DWORD vk, bool down, bool winAsyncDown, bool passThrough, bool modified, bool injected, bool alone, bool numbers)
 {
     const bool win = IsWindowsKey(vk);
     if (win && injected)
@@ -39,7 +67,7 @@ inline WinKeyAction StepWinKey(WinKeyState& s, DWORD vk, bool down, bool winAsyn
     if (win && down) {
         if (!s.key) {
             s.key = vk;
-            s.use = elevated || modified ? WinKeyUse::Forwarded : WinKeyUse::Alone;
+            s.use = passThrough || modified ? WinKeyUse::Forwarded : WinKeyUse::Alone;
         } else if (vk != s.key) {
             s.use = WinKeyUse::Forwarded;
         }

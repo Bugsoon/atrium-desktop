@@ -2,6 +2,7 @@
 #pragma once
 
 #include "shell/app_catalog.h"
+#include "win32_path.h"
 
 #include <windows.h>
 
@@ -158,7 +159,67 @@ inline std::wstring NormalizeCatalogArgs(const std::wstring& args)
     return folded.substr(cleanFirst, cleanLast - cleanFirst + 1);
 }
 
-inline bool IsCatalogDrivePath(const std::wstring& id) { return id.size() > 2 && id[1] == L':' && (id[2] == L'\\' || id[2] == L'/'); }
+inline bool IsCatalogDrivePath(std::wstring_view id) { return id.size() > 2 && id[1] == L':' && (id[2] == L'\\' || id[2] == L'/'); }
+
+inline std::wstring CatalogParentDir(std::wstring_view path) { return ParentDirectoryPath(path); }
+
+struct CatalogLaunchSpec {
+    std::wstring target;
+    std::wstring parameters;
+    std::wstring workingDirectory;
+    bool isShortcut = false;
+    bool isExecutable = false;
+    bool isUri = false;
+};
+
+inline std::wstring ResolveCatalogWorkingDir(std::wstring_view workDir, std::wstring_view fallbackPath, bool requireDrivePath = false)
+{
+    if (!workDir.empty())
+        return std::wstring(workDir);
+    if (requireDrivePath && !IsCatalogDrivePath(fallbackPath))
+        return {};
+    return ParentDirectoryPath(fallbackPath);
+}
+
+inline CatalogLaunchSpec BuildCatalogLaunchSpec(const CatalogApp& app)
+{
+    CatalogLaunchSpec spec;
+    if (IsCatalogDrivePath(app.id)) {
+        spec.target = app.id;
+        if (FoldCatalogText(app.id).ends_with(L".lnk")) {
+            spec.isShortcut = true;
+            spec.workingDirectory = ResolveCatalogWorkingDir(app.workDir, app.target, true);
+        } else {
+            spec.isExecutable = true;
+            spec.parameters = app.args;
+            spec.workingDirectory = ResolveCatalogWorkingDir(app.workDir, app.id);
+        }
+        return spec;
+    }
+    if (app.id.starts_with(L"::{")) {
+        spec.target = L"shell:" + app.id;
+        spec.isUri = true;
+        return spec;
+    }
+    spec.target = L"shell:AppsFolder\\" + app.id;
+    spec.workingDirectory = ResolveCatalogWorkingDir(app.workDir, app.target, true);
+    return spec;
+}
+
+inline CatalogLaunchSpec BuildCatalogAdminLaunchSpec(const CatalogApp& app, bool linkExists)
+{
+    if (linkExists && IsCatalogDrivePath(app.id) && FoldCatalogText(app.id).ends_with(L".lnk"))
+        return BuildCatalogLaunchSpec(app);
+    const std::wstring file = !app.target.empty() ? app.target : (IsCatalogDrivePath(app.id) ? app.id : std::wstring{});
+    if (file.empty())
+        return {};
+    CatalogLaunchSpec spec;
+    spec.target = file;
+    spec.parameters = app.args;
+    spec.workingDirectory = ResolveCatalogWorkingDir(app.workDir, file);
+    spec.isExecutable = true;
+    return spec;
+}
 
 inline bool MergeStartMenuShortcuts(std::vector<CatalogApp>& apps, const std::vector<CatalogApp>& shortcuts,
                                     const std::function<bool(const CatalogApp&)>& isLaunchable)

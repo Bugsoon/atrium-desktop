@@ -3,6 +3,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cwchar>
 #include <atomic>
 #include <condition_variable>
 #include <cwctype>
@@ -19,6 +20,8 @@ constexpr const wchar_t* kStoreFolders[] = {L"\\steamapps\\common\\", L"\\epic g
                                             L"\\riot games\\",        L"\\gog games\\",       L"\\gog galaxy\\games\\",
                                             L"\\wegameapps\\",        L"\\hoyoplay\\games\\", L"\\ubisoft game launcher\\games\\",
                                             L"\\ea games\\"};
+// Not games, though sold and installed by a game store: apps like any other.
+constexpr const wchar_t* kStoreApps[] = {L"\\steamapps\\common\\wallpaper_engine\\"};
 constexpr ULONGLONG kStoreReadMs = 30000;   // Game Bar's list, refreshed asynchronously at most this often
 constexpr ULONGLONG kPidHitTtlMs = 2000;    // short TTL on PID hits so recycled PIDs expire promptly
 constexpr ULONGLONG kPidMissTtlMs = 1500;   // short TTL on negative/empty lookups
@@ -131,7 +134,7 @@ void RequestStoreRefresh()
 
 bool IsGamePath(const std::wstring& path)
 {
-    if (path.empty())
+    if (path.empty() || std::ranges::any_of(kStoreApps, [&](const wchar_t* f) { return path.find(f) != std::wstring::npos; }))
         return false;
     if (std::ranges::any_of(kStoreFolders, [&](const wchar_t* f) { return path.find(f) != std::wstring::npos; }))
         return true;
@@ -211,6 +214,34 @@ bool IsGameWindow(HWND window)
     const ULONGLONG ttl = path.empty() ? kPidMissTtlMs : kPidHitTtlMs;
     g_byPid.insert_or_assign(pid, PidEntry{path, isGame, now + ttl, g_gen});
     return isGame;
+}
+
+std::wstring GameListEntry(HWND window)
+{
+    DWORD pid = 0;
+    if (!window || !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId() || !IsGameWindow(window))
+        return {};
+    std::wstring raw;
+    if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t buffer[MAX_PATH * 2] = {};
+        DWORD size = MAX_PATH * 2;
+        if (QueryFullProcessImageNameW(process, 0, buffer, &size))
+            raw = buffer;
+        CloseHandle(process);
+    }
+    const std::wstring path = Fold(raw); // same length: positions in it are positions in raw
+    if (path.empty())
+        return {};
+    {
+        std::lock_guard g(g_lock);
+        if (std::ranges::any_of(g_user, [&](const std::wstring& e) { return e.ends_with(L'\\') ? path.starts_with(e) : path == e; }))
+            return {};
+    }
+    for (const wchar_t* f : kStoreFolders)
+        if (const size_t at = path.find(f); at != std::wstring::npos)
+            if (const size_t end = path.find(L'\\', at + std::wcslen(f)); end != std::wstring::npos)
+                return raw.substr(0, end + 1);
+    return raw;
 }
 
 bool GameInFront(HMONITOR monitor)

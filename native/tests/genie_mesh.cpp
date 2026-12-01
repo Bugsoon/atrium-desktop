@@ -287,7 +287,7 @@ void TestGenieFlightStateMachine()
         atrium::GenieFlightStateMachine sm;
         int minCount = 0;
         const uint64_t id = sm.BeginMinimize(w1, 100.0, [&] { ++minCount; }, true);
-        Require(sm.Tick(110.0).empty() && minCount == 0, "CoverWait must hold minimize before cover frame or 50ms timeout");
+        Require(sm.Tick(110.0).empty() && minCount == 0, "CoverWait must hold minimize before cover frame or cover timeout");
         sm.NotifyCoverPresented(id, 116.0);
         auto due = sm.Tick(116.0);
         Require(due.size() == 1, "CoverPresented must release minimize callback once");
@@ -298,14 +298,14 @@ void TestGenieFlightStateMachine()
         Require(sm.Tick(116.0 + atrium::kGenieFlightMs).empty() && sm.Empty(), "minimize flight completes at flightMs");
     }
 
-    // 2. CoverTimeout (50ms) fires minimize strictly once even if cover never presents.
+    // 2. CoverTimeout fires minimize strictly once even if cover never presents.
     {
         atrium::GenieFlightStateMachine sm;
         int minCount = 0;
         sm.BeginMinimize(w1, 10.0, [&] { ++minCount; }, true);
-        Require(sm.Tick(59.0).empty(), "before 50ms timeout minimize stays held");
-        auto due = sm.Tick(60.0);
-        Require(due.size() == 1, "50ms timeout must emit minimize callback");
+        Require(sm.Tick(9.0 + atrium::kGenieCoverTimeoutMs).empty(), "before cover timeout minimize stays held");
+        auto due = sm.Tick(10.0 + atrium::kGenieCoverTimeoutMs);
+        Require(due.size() == 1, "cover timeout must emit minimize callback");
         for (const auto& fn : due)
             fn();
         Require(minCount == 1, "timeout minimize runs strictly once");
@@ -324,10 +324,25 @@ void TestGenieFlightStateMachine()
         Require(resCount == 1, "restore callback runs strictly once");
         Require(!sm.ActiveFrames().empty() && sm.ActiveFrames()[0].phase == atrium::GenieFlightPhase::RestoreHolding, "enters RestoreHolding");
 
-        sm.NotifyRestoreContentObserved(id, atrium::kGenieFlightMs + 20.0);
-        Require(sm.Tick(atrium::kGenieFlightMs + 20.0).empty(), "transitions to Dissolving on content observed");
+        const double seen = atrium::kGenieFlightMs + 20.0, settled = seen + atrium::kGenieRestoreSettleMs;
+        sm.NotifyRestoreContentObserved(id, seen);
+        Require(sm.Tick(seen).empty() && sm.ActiveFrames()[0].phase == atrium::GenieFlightPhase::RestoreHolding,
+                "content observed still holds the picture while the window draws its first frames");
+        Require(sm.Tick(settled - 1.0).empty() && sm.ActiveFrames()[0].phase == atrium::GenieFlightPhase::RestoreHolding, "holds until settled");
+        Require(sm.Tick(settled).empty(), "transitions to Dissolving once settled");
         Require(!sm.ActiveFrames().empty() && sm.ActiveFrames()[0].phase == atrium::GenieFlightPhase::Dissolving, "in Dissolving phase");
-        Require(sm.Tick(atrium::kGenieFlightMs + 20.0 + atrium::kGenieDissolveMs).empty() && sm.Empty(), "completes after dissolveMs");
+        Require(sm.Tick(settled + atrium::kGenieDissolveMs).empty() && sm.Empty(), "completes after dissolveMs");
+    }
+
+    // 3b. A window seen late never holds past the max hold.
+    {
+        atrium::GenieFlightStateMachine sm;
+        const uint64_t id = sm.BeginRestore(w1, 0.0, nullptr);
+        sm.Tick(atrium::kGenieFlightMs);
+        const double maxEnd = atrium::kGenieFlightMs + atrium::kGenieRestoreMaxHoldMs;
+        sm.NotifyRestoreContentObserved(id, maxEnd - 10.0);
+        Require(sm.Tick(maxEnd - 1.0).empty() && sm.ActiveFrames()[0].phase == atrium::GenieFlightPhase::RestoreHolding, "late content still holding");
+        Require(sm.Tick(maxEnd).empty() && sm.ActiveFrames()[0].phase == atrium::GenieFlightPhase::Dissolving, "settle is capped by the max hold");
     }
 
     // 4. Bounded restore max-hold fallback when content-ready is never observed.
@@ -521,12 +536,12 @@ void TestCoverReadyNotifyInvariants()
     // Texture upload / draw skipped: must NOT emit CoverReady so window is not minimized over a blank frame.
     const atrium::GeniePresentedFlags failedDraw = atrium::EvaluateGenieFlightNotify(id, false, false, reportedFirstFrames, reportedPourDone);
     Require(!failedDraw.notify && !failedDraw.firstFrame && !reportedFirstFrames.contains(id), "undrawn flight must not emit first-frame CoverReady");
-    Require(sm.Tick(120.0).empty() && minCalls == 0, "CoverWait holds until real draw or 50ms CoverTimeout");
+    Require(sm.Tick(120.0).empty() && minCalls == 0, "CoverWait holds until real draw or CoverTimeout");
 
-    // 50ms CoverTimeout still releases minimize if draw never succeeds.
-    for (const auto& fn : sm.Tick(150.0))
+    // CoverTimeout still releases minimize if draw never succeeds.
+    for (const auto& fn : sm.Tick(100.0 + atrium::kGenieCoverTimeoutMs))
         fn();
-    Require(minCalls == 1, "failed-draw flight falls back to 50ms CoverTimeout cleanly");
+    Require(minCalls == 1, "failed-draw flight falls back to CoverTimeout cleanly");
 
     // Subsequent successful draw emits first-frame notification once and deduplicates later frames.
     const atrium::GeniePresentedFlags firstDraw = atrium::EvaluateGenieFlightNotify(id, true, false, reportedFirstFrames, reportedPourDone);
@@ -626,10 +641,11 @@ void TestGenieSpeedPresets()
         fn();
     Require(resCalls == 1, "custom slow restore callback runs once");
     sm.NotifyRestoreContentObserved(restoreId, 780.0);
-    Require(sm.Tick(780.0).empty() && !sm.Empty() && sm.ActiveFrames()[0].phase == atrium::GenieFlightPhase::Dissolving,
-            "restore enters Dissolving on content observed");
-    Require(sm.Tick(780.0 + 199.0).empty() && !sm.Empty(), "custom slow dissolve must stay active before dissolveMs");
-    Require(sm.Tick(780.0 + 200.0).empty() && sm.Empty(), "custom slow dissolve completes at dissolveMs");
+    const double settled = 780.0 + atrium::kGenieRestoreSettleMs;
+    Require(sm.Tick(settled).empty() && !sm.Empty() && sm.ActiveFrames()[0].phase == atrium::GenieFlightPhase::Dissolving,
+            "restore enters Dissolving once content observed has settled");
+    Require(sm.Tick(settled + 199.0).empty() && !sm.Empty(), "custom slow dissolve must stay active before dissolveMs");
+    Require(sm.Tick(settled + 200.0).empty() && sm.Empty(), "custom slow dissolve completes at dissolveMs");
 
     // Changing config mid-flight must snapshot per-flight timing so active animations stay monotonic.
     cfg.flightMs = slow.flightMs;

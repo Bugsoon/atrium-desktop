@@ -8,6 +8,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace atrium {
 
@@ -125,6 +126,9 @@ void StartMenu::OpenSyncMenu()
         for (MenuEntry& e : entries)
             e.disabled = true;
     menuOpen_ = true;
+    hover_.clear();
+    tipText_.clear();
+    tipRect_ = {};
     menu->Open(
         std::move(entries), at, MenuPlace::Below,
         [this](int cmd) {
@@ -307,6 +311,9 @@ void StartMenu::ContextMenu(const std::wstring& id, POINT screen)
         return;
     const std::wstring openKey = folder_ >= 0 ? tiles_[size_t(folder_)].key : L"";
     menuOpen_ = true;
+    hover_.clear();
+    tipText_.clear();
+    tipRect_ = {};
     menu->Open(
         std::move(entries), screen, MenuPlace::Below, [this, app, folderKey, openKey](int cmd) { RunContextCommand(cmd, app, folderKey, openKey); },
         [this] { FinishMenuClose(surface_, menu, menuOpen_, [this] { Close(false); }); });
@@ -317,6 +324,9 @@ void StartMenu::StartNaming(const std::wstring& key)
 {
     auto begin = [&](const std::wstring& k, const std::wstring& hit, const std::wstring& draft) {
         naming_ = true, namingKey_ = k, namingHit_ = hit, nameDraft_ = draft;
+        hover_.clear();
+        tipText_.clear();
+        tipRect_ = {};
         surface_.Invalidate();
     };
     if (key.empty() || key.starts_with(L"folder:")) {
@@ -381,7 +391,8 @@ void StartMenu::FinishNaming(bool keep)
 
 void StartMenu::PaintHoverTip(Canvas& c, const Theme& /*t*/)
 {
-    if (tipText_.empty() || drag_.on || menuOpen_)
+    if (tipText_.empty() || drag_.on || menuOpen_ || powerOpen_ || sizing_ || naming_ || folderClosing_ || std::fabs(pageShown_ - float(page_)) > 0.01f ||
+        (folder_ >= 0 && (folderGrow_ < 0.99f || std::fabs(folderPageShown_ - float(folderPage_)) > 0.01f)))
         return;
     const D2D1_RECT_F b = MainRect();
     const float sz = std::max(11.5f, LabelSize());

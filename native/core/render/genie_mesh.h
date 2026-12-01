@@ -21,8 +21,11 @@ inline constexpr float kGenieMinExtentPx = 2.0f;
 inline constexpr int kGenieDefaultPicturePadPx = 2;
 
 inline constexpr double kGenieFlightMs = 560.0;
-inline constexpr double kGenieCoverTimeoutMs = 50.0;
-inline constexpr double kGenieRestoreMaxHoldMs = 180.0;
+inline constexpr double kGenieCoverTimeoutMs = 120.0;
+// A restored window reports visible before its own frames are composed (often 60-100 ms later, longer on 4K),
+// so the picture holds a settle time after that before it dissolves; never past the max hold.
+inline constexpr double kGenieRestoreSettleMs = 110.0;
+inline constexpr double kGenieRestoreMaxHoldMs = 400.0;
 inline constexpr double kGenieDissolveMs = 160.0;
 
 struct GenieTiming {
@@ -305,6 +308,7 @@ enum class GenieFlightPhase { CoverWait, Flying, PouringOut, RestoreHolding, Dis
 struct GenieFlightConfig {
     double flightMs = kGenieFlightMs;
     double coverTimeoutMs = kGenieCoverTimeoutMs;
+    double restoreSettleMs = kGenieRestoreSettleMs;
     double restoreMaxHoldMs = kGenieRestoreMaxHoldMs;
     double dissolveMs = kGenieDissolveMs;
 };
@@ -515,12 +519,15 @@ private:
                 due.push_back(std::exchange(e.restoreCb, nullptr));
         }
         if (e.phase == GenieFlightPhase::RestoreHolding) {
-            const double restoreMaxHoldMs = std::max(0.0, config_.restoreMaxHoldMs);
+            const double maxHoldEnd = e.restoreHoldStartMs + std::max(0.0, config_.restoreMaxHoldMs);
+            const double settledAt =
+                e.restoreObserved ? std::max(e.restoreHoldStartMs, e.restoreObservedAtMs + std::max(0.0, config_.restoreSettleMs)) : maxHoldEnd;
             e.meshT = 0.0f;
             e.opacity = 1.0f;
-            if (!e.restoreObserved && (nowMs - e.restoreHoldStartMs) < restoreMaxHoldMs)
+            const double dissolveAt = std::min(settledAt, maxHoldEnd);
+            if (nowMs < dissolveAt)
                 return;
-            e.dissolveStartMs = e.restoreObserved ? std::max(e.restoreHoldStartMs, e.restoreObservedAtMs) : (e.restoreHoldStartMs + restoreMaxHoldMs);
+            e.dissolveStartMs = dissolveAt;
             e.phase = GenieFlightPhase::Dissolving;
         }
         if (e.phase == GenieFlightPhase::Dissolving) {

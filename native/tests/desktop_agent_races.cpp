@@ -1,3 +1,4 @@
+#include "settings.h"
 #include "shell/desktop_agent_client.h"
 #include "shell/desktop_agent_host.h"
 #include "shell/desktop_agent_ipc.h"
@@ -70,8 +71,8 @@ HANDLE SpawnRaceChild(uint64_t gen, const std::wstring& cmdPipe, const std::wstr
     const std::wstring exe = ModulePath();
     if (exe.empty())
         return errOut = ERROR_FILE_NOT_FOUND, nullptr;
-    std::wstring cmdLine =
-        L"\"" + exe + L"\" --race-evt-child " + std::to_wstring(gen) + L" \"" + cmdPipe + L"\" \"" + evtPipe + L"\" \"" + nonce + L"\" \"" + sentEvt + L"\"";
+    std::wstring cmdLine = L"\"" + exe + L"\" --race-evt-child " + std::to_wstring(gen) + L" \"" + cmdPipe + L"\" \"" + evtPipe + L"\" \"" + nonce + L"\" \"" +
+                           sentEvt + L"\"" + DataDirectoryArgs();
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
@@ -567,6 +568,170 @@ void TestFailedTrayHostStartReturnsNotOkAndRetries()
         mockSrv.join();
 }
 
+void TestProducerSnapshotSanitizesOverlongIdentityAndEnforcesWireBudget()
+{
+    HostIcon badEmptyKey;
+    badEmptyKey.key = L"";
+    badEmptyKey.tip = L"empty-key";
+
+    HostIcon badLongKey;
+    badLongKey.key = std::wstring(kMaxAgentPathLength + 5, L'k');
+    badLongKey.tip = L"long-key";
+
+    HostIcon overlongMeta;
+    overlongMeta.key = L"hwnd:10:1";
+    overlongMeta.hwnd = reinterpret_cast<HWND>(10);
+    overlongMeta.uid = 1;
+    overlongMeta.pid = 1001;
+    overlongMeta.exe = std::wstring(kMaxAgentPathLength + 10, L'e');
+    overlongMeta.tip = std::wstring(kMaxAgentPathLength + 10, L't');
+    overlongMeta.packageFamily = std::wstring(kMaxAgentPackageFamilyLength + 10, L'f');
+    overlongMeta.image = std::make_shared<const IconImage>(IconImage::FromBgra(2, 2, std::vector<uint8_t>(16, 0x7F)));
+    overlongMeta.imageVersion = 11;
+    overlongMeta.imageIsFallback = true;
+
+    TraySnapshotAckState ackState;
+    bool deferred = false;
+    const AgentEventMessage sanitized = BuildAgentTraySnapshotEvent({badEmptyKey, badLongKey, overlongMeta}, false, TrayHostYieldReason::None, GetTickCount64(),
+                                                                    1, 1300 * 1024, ackState, deferred);
+    Check(!deferred && sanitized.snapshot.icons.size() == 1, "BuildAgentTraySnapshotEvent drops empty/overlong keys");
+    const auto& dto = sanitized.snapshot.icons[0];
+    Check(dto.exe.empty() && dto.tip.empty() && dto.packageFamily.empty() && dto.imageIsFallback,
+          "overlong optional exe/tip/packageFamily omitted rather than truncated and imageIsFallback preserved");
+    AgentEventMessage roundTripped;
+    const std::string wire = SerializeAgentEvent(sanitized);
+    Check(wire.size() <= kMaxAgentMessageBytes && ValidateAndParseAgentEvent(wire, roundTripped) && roundTripped.snapshot.icons.size() == 1 &&
+              roundTripped.snapshot.icons[0].imageIsFallback,
+          "sanitized snapshot round-trips through wire parser with imageIsFallback");
+
+    std::string badTypeWire = wire;
+    const size_t fbPos = badTypeWire.find("\"imageIsFallback\":true");
+    Check(fbPos != std::string::npos, "imageIsFallback serialized on wire when true");
+    if (fbPos != std::string::npos) {
+        badTypeWire.replace(fbPos, 22, R"("imageIsFallback":"yes")");
+        AgentEventMessage badParsed;
+        Check(!ValidateAndParseAgentEvent(badTypeWire, badParsed), "JsonToTrayIcon rejects non-boolean imageIsFallback");
+    }
+
+    // Multi-icon UTF-8-heavy snapshot exceeding 2 MiB: pass 1 sheds backmost bitmaps to fit wire budget,
+    // and pass 2 completes remaining bitmaps once pass 1 icons are ACKed.
+    std::vector<HostIcon> heavy;
+    const auto px = std::make_shared<const IconImage>(IconImage::FromBgra(256, 256, std::vector<uint8_t>(256 * 256 * 4, 0xAB)));
+    for (int i = 0; i < 6; ++i) {
+        HostIcon ic;
+        ic.key = L"hwnd:" + std::to_wstring(100 + i) + L":1";
+        ic.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(100 + i));
+        ic.uid = 1;
+        ic.pid = 2000 + static_cast<DWORD>(i);
+        ic.tip = std::wstring(3000, L'中');
+        ic.exe = L"c:\\app\\heavy" + std::to_wstring(i) + L".exe";
+        ic.image = px;
+        ic.imageVersion = 100 + static_cast<uint64_t>(i);
+        heavy.push_back(std::move(ic));
+    }
+    ackState.Reset();
+    bool pass1Deferred = false;
+    const AgentEventMessage pass1 =
+        BuildAgentTraySnapshotEvent(heavy, false, TrayHostYieldReason::None, GetTickCount64(), 77, 10 * 1024 * 1024, ackState, pass1Deferred);
+    const std::string pass1Wire = SerializeAgentEvent(pass1);
+    AgentEventMessage pass1Parsed;
+    Check(pass1Deferred && pass1Wire.size() <= kMaxAgentMessageBytes && ValidateAndParseAgentEvent(pass1Wire, pass1Parsed),
+          "UTF-8-heavy multi-icon snapshot >2 MiB sheds bitmaps to stay within wire budget");
+    ackState.RecordAck(77, pass1.snapshot, true);
+    Check(ackState.HasUnconfirmedWithEmptyPixels(77, pass1.snapshot), "pass 1 leaves deferred icons unconfirmed");
+
+    bool pass2Deferred = false;
+    const AgentEventMessage pass2 =
+        BuildAgentTraySnapshotEvent(heavy, false, TrayHostYieldReason::None, GetTickCount64(), 77, 10 * 1024 * 1024, ackState, pass2Deferred);
+    const std::string pass2Wire = SerializeAgentEvent(pass2);
+    Check(!pass2Deferred && pass2Wire.size() <= kMaxAgentMessageBytes && !pass2.snapshot.icons.back().pixels.empty(),
+          "pass 2 delivers remaining deferred bitmaps within wire budget");
+    ackState.RecordAck(77, pass2.snapshot, true);
+    Check(!ackState.HasUnconfirmedWithEmptyPixels(77, pass2.snapshot), "all heavy icons confirmed after pass 2");
+
+    // Forward-progress test when metadata alone fits maxBytes, while adding 1 unconfirmed bitmap exceeds maxBytes:
+    // producer trims optional metadata so the bitmap makes progress, then ACK restores full metadata cleanly.
+    std::vector<HostIcon> tight(2);
+    const auto smallPx = std::make_shared<const IconImage>(IconImage::FromBgra(24, 24, std::vector<uint8_t>(24 * 24 * 4, 0x33)));
+    for (int i = 0; i < 2; ++i) {
+        tight[size_t(i)].key = L"hwnd:" + std::to_wstring(200 + i) + L":1";
+        tight[size_t(i)].hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(200 + i));
+        tight[size_t(i)].uid = 1, tight[size_t(i)].pid = 3000 + DWORD(i);
+        tight[size_t(i)].tip = std::wstring(1500, L'测'), tight[size_t(i)].exe = L"c:\\app\\tight" + std::to_wstring(i) + L".exe";
+    }
+    ackState.Reset();
+    const size_t metaOnlyBytes =
+        SerializeAgentEvent(BuildAgentTraySnapshotEvent(tight, false, TrayHostYieldReason::None, 1, 88, 10 * 1024 * 1024, ackState, deferred)).size();
+    tight[0].image = smallPx, tight[0].imageVersion = 501;
+    const size_t tightLimit = metaOnlyBytes + 100;
+    const AgentEventMessage tightPass1 =
+        BuildAgentTraySnapshotEvent(tight, false, TrayHostYieldReason::None, 1, 88, 10 * 1024 * 1024, ackState, deferred, tightLimit);
+    Check(deferred && SerializeAgentEvent(tightPass1).size() <= tightLimit && !tightPass1.snapshot.icons[0].pixels.empty(),
+          "snapshot trims optional metadata to make forward progress on unconfirmed bitmap");
+    ackState.RecordAck(88, tightPass1.snapshot, true);
+    Check(!ackState.HasUnconfirmedWithEmptyPixels(88, tightPass1.snapshot), "unconfirmed bitmap set clears after ACK");
+    const AgentEventMessage tightPass2 =
+        BuildAgentTraySnapshotEvent(tight, false, TrayHostYieldReason::None, 1, 88, 10 * 1024 * 1024, ackState, deferred, tightLimit);
+    Check(!deferred && SerializeAgentEvent(tightPass2).size() <= tightLimit && tightPass2.snapshot.icons[1].tip == tight[1].tip,
+          "confirmed steady-state restores full metadata within wire budget");
+}
+
+void TestOpenExistingSkipsUntrustedBorrowedIdentity()
+{
+    const std::wstring cmdPipe = UniquePipe(L"OpenExistCmd", 8), evtPipe = UniquePipe(L"OpenExistEvt", 8);
+    const DWORD selfPid = GetCurrentProcessId();
+    constexpr uint64_t kGen = 508;
+    const winrt::handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, ev{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    std::atomic_int traySendCount{0};
+    std::thread mockSrv([&] {
+        const winrt::handle srv{CreateSameUserNamedPipeServer(cmdPipe)};
+        OVERLAPPED ov{};
+        ov.hEvent = ev.get();
+        if (srv.get() == INVALID_HANDLE_VALUE || !ConnectNamedPipeOverlapped(srv.get(), ov, stop.get()))
+            return;
+        while (WaitForSingleObject(stop.get(), 0) == WAIT_TIMEOUT) {
+            std::string raw;
+            bool disc = false;
+            AgentCommandMessage cmd;
+            if (!ReadPipeMessageOverlapped(srv.get(), ov, stop.get(), raw, disc) || !ValidateAndParseAgentCommand(raw, cmd))
+                break;
+            if (cmd.type == AgentCommandType::TraySend)
+                traySendCount.fetch_add(1);
+            AgentCommandReply r{true, selfPid, kGen, HostSendStatus::Sent};
+            if (!WritePipeMessageOverlapped(srv.get(), ov, stop.get(), SerializeAgentCommandReply(r)) || cmd.type == AgentCommandType::Quit)
+                break;
+        }
+        DisconnectNamedPipe(srv.get());
+    });
+    DesktopAgentClientOptions opts{
+        0, selfPid, kGen, cmdPipe, evtPipe, true, false, true, [](const std::wstring&, DWORD& e) -> HANDLE {
+                                       return e = 0, nullptr; }, 3000};
+    {
+        DesktopAgentClient client({}, opts);
+        TrayModel tray(nullptr, 0);
+        tray.SetDesktopAgent(&client);
+        Check(WaitUntil([&] { return client.Running(); }, 4000), "open-existing mock client connected");
+
+        TrayIcon borrowed;
+        borrowed.exe = L"c:\\atrium-test\\untrusted_test_app.exe";
+        borrowed.hostKey = L"hwnd:10:1";
+        borrowed.pid = 4242;
+        borrowed.trustedIdentity = false;
+        tray.SetSnapshotForTest({borrowed});
+        Check(!tray.OpenExisting(borrowed.exe) && traySendCount.load() == 0, "OpenExisting skips untrusted borrowed identity and sends 0 tray-send RPCs");
+
+        borrowed.trustedIdentity = true;
+        tray.SetSnapshotForTest({borrowed});
+        Check(tray.OpenExisting(borrowed.exe) && traySendCount.load() == 1, "OpenExisting routes trusted identity to OpenIcon and sends 1 tray-send RPC");
+
+        tray.SetDesktopAgent(nullptr);
+        SetEvent(stop.get());
+        client.Shutdown();
+    }
+    if (mockSrv.joinable())
+        mockSrv.join();
+}
+
 } // namespace
 
 int main()
@@ -588,6 +753,8 @@ int main()
     TestLostReplyDoesNotSkipDisableOrClear();
     TestHostPersistsAnchorAcrossTrayHostToggle();
     TestFailedTrayHostStartReturnsNotOkAndRetries();
+    TestProducerSnapshotSanitizesOverlongIdentityAndEnforcesWireBudget();
+    TestOpenExistingSkipsUntrustedBorrowedIdentity();
     winrt::uninit_apartment();
     return g_failures == 0 ? 0 : 1;
 }

@@ -6,6 +6,9 @@
 #include "../posted.h"
 #include "../win32_path.h"
 
+#include <knownfolders.h>
+#include <shlobj.h>
+
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
@@ -13,6 +16,8 @@
 #include <winrt/Windows.UI.Notifications.h>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cwctype>
 #include <map>
 #include <vector>
@@ -137,18 +142,23 @@ bool SenderInFront(const SeenToast& toast, const std::vector<ForegroundApp>& rec
     });
 }
 
-void PollOnce(const wunm::UserNotificationListener& listener, HWND notify, UINT msg, std::map<uint32_t, SeenToast>& seen, bool first, bool notifyAlways,
-              std::vector<ForegroundApp>& recentForeground, int& posted)
+struct PollOutcome {
+    bool changed = false;
+    bool hasActiveToast = false;
+};
+
+PollOutcome PollOnce(const wunm::UserNotificationListener& listener, HWND notify, UINT msg, std::map<uint32_t, SeenToast>& seen, bool first, bool notifyAlways,
+                     std::vector<ForegroundApp>& recentForeground, int& posted)
 {
     if (notifyAlways) // only kept cards need to know who was in front
         RecordForegroundApp(recentForeground, GetTickCount64());
     auto list = listener.GetNotificationsAsync(wun::NotificationKinds::Toast).get();
     std::map<uint32_t, SeenToast> now;
     const auto clock = winrt::clock::now();
+    bool changed = false;
     for (const auto& un : list) {
-        // Reading a toast's text parses its XML: every second for every toast in the
-        // notification centre, that was most of Atrium's idle CPU. A toast is read when
-        // it is new, and while it is recent (senders update theirs in place soon after).
+        // Reading a toast's text parses its XML; only a toast that is new or recent
+        // is hashed here because senders update live toasts in place soon after creation.
         auto old = seen.find(un.Id());
         const bool recent = clock - un.CreationTime() < std::chrono::minutes(2);
         if (old != seen.end() && !recent) {
@@ -160,6 +170,7 @@ void PollOnce(const wunm::UserNotificationListener& listener, HWND notify, UINT 
         entry = {hash, old != seen.end() && old->second.posted, old != seen.end() ? old->second.app : L"", old != seen.end() ? old->second.appId : L""};
         if (first || (old != seen.end() && old->second.hash == hash))
             continue;
+        changed = true;
         Notice n = ToNotice(un);
         if (n.title.empty() && n.body.empty())
             continue;
@@ -173,10 +184,282 @@ void PollOnce(const wunm::UserNotificationListener& listener, HWND notify, UINT 
         if (posted <= 3 || posted % 50 == 0)
             Log(L"listener: %s toast from %s (%d so far)", old == seen.end() ? L"new" : L"updated", app.c_str(), posted);
     }
-    for (Notice& gone : DiffGoneToasts(seen, now, first, notifyAlways, [&](const SeenToast& t) { return SenderInFront(t, recentForeground); }))
+    for (Notice& gone : DiffGoneToasts(seen, now, first, notifyAlways, [&](const SeenToast& t) { return SenderInFront(t, recentForeground); })) {
+        changed = true;
         PostOwned(notify, msg, 0, std::make_unique<Notice>(std::move(gone)));
+    }
+    const bool hasActive = std::ranges::any_of(now, [](const auto& kv) { return kv.second.posted; });
     seen = std::move(now);
+    return {changed, hasActive};
 }
+
+std::wstring WpnNotificationsDir()
+{
+    PWSTR localAppData = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &localAppData)) || !localAppData) {
+        CoTaskMemFree(localAppData);
+        return {};
+    }
+    std::wstring dir(localAppData);
+    CoTaskMemFree(localAppData);
+    return dir + L"\\Microsoft\\Windows\\Notifications";
+}
+
+bool BufferHasWpnDbChange(const std::array<BYTE, 4096>& buf, DWORD bytes)
+{
+    if (bytes == 0)
+        return false;
+    size_t offset = 0;
+    while (offset + offsetof(FILE_NOTIFY_INFORMATION, FileName) <= bytes) {
+        const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buf.data() + offset);
+        const size_t nameBytes = info->FileNameLength;
+        const size_t avail = bytes - offset - offsetof(FILE_NOTIFY_INFORMATION, FileName);
+        if (nameBytes > avail)
+            break;
+        if (IsWpnDatabaseFile(std::wstring_view(info->FileName, nameBytes / sizeof(wchar_t))))
+            return true;
+        if (info->NextEntryOffset == 0 || info->NextEntryOffset > bytes - offset)
+            break;
+        offset += info->NextEntryOffset;
+    }
+    return false;
+}
+
+class WpnDirWatcher {
+public:
+    WpnDirWatcher() : event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~WpnDirWatcher()
+    {
+        Close();
+        if (event_)
+            CloseHandle(event_);
+    }
+    WpnDirWatcher(const WpnDirWatcher&) = delete;
+    WpnDirWatcher& operator=(const WpnDirWatcher&) = delete;
+
+    bool Active() const { return dir_ != INVALID_HANDLE_VALUE && pending_; }
+    HANDLE Event() const { return event_; }
+
+    bool Open()
+    {
+        Close();
+        if (!event_)
+            return false;
+        const std::wstring dirPath = WpnNotificationsDir();
+        if (dirPath.empty())
+            return false;
+        // Follow junctions without FILE_FLAG_OPEN_REPARSE_POINT (users may place Notifications on a RAM disk).
+        dir_ = CreateFileW(dirPath.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+        if (dir_ == INVALID_HANDLE_VALUE)
+            return false;
+        if (!Reissue()) {
+            Close();
+            return false;
+        }
+        return true;
+    }
+
+    void Close()
+    {
+        if (dir_ != INVALID_HANDLE_VALUE && pending_) {
+            CancelIoEx(dir_, &ov_);
+            DWORD ignored = 0;
+            GetOverlappedResult(dir_, &ov_, &ignored, TRUE);
+            pending_ = false;
+        }
+        if (dir_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(dir_);
+            dir_ = INVALID_HANDLE_VALUE;
+        }
+        if (event_)
+            ResetEvent(event_);
+    }
+
+    WpnWatchConsumeResult ConsumeChanged()
+    {
+        if (!Active())
+            return {};
+        DWORD bytes = 0;
+        if (!GetOverlappedResult(dir_, &ov_, &bytes, FALSE)) {
+            const WpnWatchErrorAction action = ClassifyWpnWatchError(GetLastError());
+            if (action.keepPending)
+                return {};
+            pending_ = false;
+            if (action.close || (action.reissue && !Reissue()))
+                Close();
+            return {.dbChanged = false, .rescanNeeded = action.rescanNeeded};
+        }
+        pending_ = false;
+        const WpnWatchConsumeResult out = ClassifyWpnWatchCompletion(bytes, BufferHasWpnDbChange(buf_, bytes));
+        if (!Reissue())
+            Close();
+        return out;
+    }
+
+private:
+    bool Reissue()
+    {
+        if (dir_ == INVALID_HANDLE_VALUE || !event_)
+            return false;
+        ResetEvent(event_);
+        ov_ = {};
+        ov_.hEvent = event_;
+        constexpr DWORD kMask = FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_FILE_NAME;
+        const BOOL ok = ReadDirectoryChangesW(dir_, buf_.data(), DWORD(buf_.size()), FALSE, kMask, nullptr, &ov_, nullptr);
+        if (!ok && GetLastError() != ERROR_IO_PENDING)
+            return false;
+        pending_ = true;
+        return true;
+    }
+
+    HANDLE event_ = nullptr;
+    HANDLE dir_ = INVALID_HANDLE_VALUE;
+    OVERLAPPED ov_{};
+    std::array<BYTE, 4096> buf_{};
+    bool pending_ = false;
+};
+
+class ListenerRunner {
+public:
+    ListenerRunner(wunm::UserNotificationListener listener, HWND notify, UINT msg, HANDLE wake, const std::atomic<bool>& stop, const std::atomic<bool>& always)
+        : listener_(std::move(listener)),
+          notify_(notify),
+          msg_(msg),
+          wake_(wake),
+          stop_(stop),
+          always_(always),
+          access_(listener_.GetAccessStatus())
+    {
+        const bool initialWatch = access_ == wunm::UserNotificationListenerAccessStatus::Allowed && watcher_.Open();
+        if (access_ != wunm::UserNotificationListenerAccessStatus::Allowed)
+            Log(L"listener: access %s, not mirroring Windows notifications", AccessName(access_));
+        else if (initialWatch)
+            Log(L"listener: mirroring Windows notifications (watching WPN store)");
+        else
+            Log(L"listener: mirroring Windows notifications (WPN store watch unavailable, fallback polling)");
+    }
+
+    void Run()
+    {
+        while (!stop_)
+            Step();
+    }
+
+private:
+    void Step()
+    {
+        const ULONGLONG nowTick = GetTickCount64();
+        if (access_ != wunm::UserNotificationListenerAccessStatus::Allowed) {
+            HandleDeniedAccess(nowTick);
+            return;
+        }
+        if (!watcher_.Active() && nowTick - lastWatchRetryAt_ >= kWpnWatchRetryMs) {
+            lastWatchRetryAt_ = nowTick;
+            if (watcher_.Open())
+                Log(L"listener: WPN store watch restored");
+        }
+        const ULONGLONG fallbackMs = !watcher_.Active() ? kWpnNoWatchPollMs : (hasActiveToast_ ? kWpnRecentFallbackMs : kWpnIdleFallbackMs);
+        const bool dueFallback = first_ || (nowTick - lastPollAt_ >= fallbackMs);
+        const bool dueDir = dirState_.hasPendingDirPoll && nowTick >= dirState_.pendingPollAt;
+        if (dueFallback || dueDir) {
+            ExecutePoll(dueDir && !dueFallback);
+            return;
+        }
+        WaitStep(NextWpnWaitMs(nowTick, watcher_.Active(), dirState_.hasPendingDirPoll, dirState_.pendingPollAt, lastPollAt_, hasActiveToast_));
+    }
+
+    void HandleDeniedAccess(ULONGLONG nowTick)
+    {
+        if (nowTick - lastAccessCheckAt_ >= kWpnDeniedRetryMs) {
+            lastAccessCheckAt_ = nowTick;
+            try {
+                access_ = listener_.GetAccessStatus();
+            } catch (const winrt::hresult_error&) {
+            }
+            if (access_ == wunm::UserNotificationListenerAccessStatus::Allowed) {
+                Log(L"listener: access Allowed");
+                first_ = true;
+                lastPollAt_ = 0;
+                if (watcher_.Open())
+                    Log(L"listener: mirroring Windows notifications (watching WPN store)");
+                return;
+            }
+        }
+        WaitForSingleObject(wake_, kWpnDeniedRetryMs);
+    }
+
+    void ExecutePoll(bool triggeredByDir)
+    {
+        const bool wasRescan = dirState_.pendingRescan;
+        dirState_ = {};
+        try {
+            const PollOutcome outcome = PollOnce(listener_, notify_, msg_, seen_, first_, always_.load(std::memory_order_relaxed), recentForeground_, posted_);
+            first_ = false;
+            hasActiveToast_ = outcome.hasActiveToast;
+            const ULONGLONG afterPoll = GetTickCount64();
+            lastPollAt_ = afterPoll;
+            suppressDirUntil_ = NextWpnSuppressUntil(afterPoll, suppressDirUntil_, triggeredByDir && !wasRescan, outcome.changed, noOpStreak_);
+        } catch (const winrt::hresult_error& e) {
+            Log(L"listener: read failed 0x%08X", unsigned(e.code()));
+            lastPollAt_ = GetTickCount64();
+            RecheckAccessAfterFailure();
+        }
+    }
+
+    void RecheckAccessAfterFailure()
+    {
+        try {
+            const auto nowAccess = listener_.GetAccessStatus();
+            if (nowAccess == access_)
+                return;
+            Log(L"listener: access %s", AccessName(nowAccess));
+            access_ = nowAccess;
+            lastAccessCheckAt_ = lastPollAt_;
+            if (access_ != wunm::UserNotificationListenerAccessStatus::Allowed) {
+                watcher_.Close();
+                seen_.clear();
+                recentForeground_.clear();
+                hasActiveToast_ = false;
+                dirState_ = {};
+                first_ = true;
+            }
+        } catch (const winrt::hresult_error&) {
+        }
+    }
+
+    void WaitStep(DWORD waitMs)
+    {
+        if (!watcher_.Active() || !watcher_.Event()) {
+            WaitForSingleObject(wake_, waitMs);
+            return;
+        }
+        HANDLE handles[2] = {wake_, watcher_.Event()};
+        const DWORD res = WaitForMultipleObjects(2, handles, FALSE, waitMs);
+        if (res == WAIT_OBJECT_0 + 1)
+            ApplyWpnWatchConsume(dirState_, watcher_.ConsumeChanged(), GetTickCount64(), suppressDirUntil_);
+    }
+
+    wunm::UserNotificationListener listener_;
+    HWND notify_;
+    UINT msg_;
+    HANDLE wake_;
+    const std::atomic<bool>& stop_;
+    const std::atomic<bool>& always_;
+    wunm::UserNotificationListenerAccessStatus access_;
+    WpnDirWatcher watcher_;
+    std::map<uint32_t, SeenToast> seen_;
+    std::vector<ForegroundApp> recentForeground_;
+    bool first_ = true;
+    bool hasActiveToast_ = false;
+    WpnPendingDirState dirState_;
+    int posted_ = 0;
+    int noOpStreak_ = 0;
+    ULONGLONG lastPollAt_ = 0;
+    ULONGLONG suppressDirUntil_ = 0;
+    ULONGLONG lastAccessCheckAt_ = GetTickCount64();
+    ULONGLONG lastWatchRetryAt_ = lastAccessCheckAt_;
+};
 
 } // namespace
 
@@ -209,44 +492,7 @@ void NotificationListener::Run()
 {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     try {
-        auto listener = wunm::UserNotificationListener::Current();
-        auto access = listener.GetAccessStatus();
-        if (access != wunm::UserNotificationListenerAccessStatus::Allowed) {
-            // Asking needs a user prompt, which belongs to the settings, not to a
-            // background thread; the user grants it in Windows privacy settings.
-            Log(L"listener: access %s, not mirroring Windows notifications", AccessName(access));
-        }
-        // NotificationChanged fails for unpackaged processes:
-        // poll instead. The first pass only records what is already there;
-        // later a toast is posted when it appears and again when its text
-        // changes (senders update a toast in place).
-        std::map<uint32_t, SeenToast> seen; // id -> hash, posted flag, sender metadata
-        std::vector<ForegroundApp> recentForeground;
-        bool first = true;
-        int posted = 0;
-        if (access == wunm::UserNotificationListenerAccessStatus::Allowed)
-            Log(L"listener: mirroring Windows notifications (polling every second)");
-        while (!stop_) {
-            try {
-                // The user can withdraw the access in Windows' privacy settings at any time.
-                auto nowAccess = listener.GetAccessStatus();
-                if (nowAccess != access) {
-                    Log(L"listener: access %s", AccessName(nowAccess));
-                    access = nowAccess;
-                }
-                if (access == wunm::UserNotificationListenerAccessStatus::Allowed) {
-                    PollOnce(listener, notify_, msg_, seen, first, always_.load(std::memory_order_relaxed), recentForeground, posted);
-                    first = false;
-                } else {
-                    seen.clear();
-                    recentForeground.clear();
-                    first = true; // access restored later: existing notifications form a new baseline
-                }
-            } catch (const winrt::hresult_error& e) {
-                Log(L"listener: read failed 0x%08X", unsigned(e.code()));
-            }
-            WaitForSingleObject(wake_, access == wunm::UserNotificationListenerAccessStatus::Allowed ? 1000 : 10000);
-        }
+        ListenerRunner(wunm::UserNotificationListener::Current(), notify_, msg_, wake_, stop_, always_).Run();
     } catch (const winrt::hresult_error& e) {
         Log(L"listener: unavailable 0x%08X", unsigned(e.code()));
     }

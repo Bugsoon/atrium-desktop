@@ -86,10 +86,41 @@ inline HWND SelectActivationTarget(HWND owner, bool ownerEnabled, ActivationCand
 
 inline bool IsSystemHelperWindowClass(std::wstring_view className) { return className == L"IME" || className == L"MSCTFIME UI" || className == L"GDI+ Window"; }
 
-inline bool IsHiddenMainWindowCandidate(bool visible, bool owned, DWORD exStyle, bool enabled, bool cloaked, std::wstring_view title,
+inline bool HasAppFrameStyle(DWORD style, DWORD exStyle)
+{
+    return (style & WS_CAPTION) == WS_CAPTION || (style & (WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0 || (exStyle & WS_EX_APPWINDOW) != 0;
+}
+
+inline bool HasHiddenMainWindowStyles(DWORD style, DWORD exStyle)
+{
+    if ((style & WS_CHILD) != 0)
+        return false;
+    if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE)) != 0)
+        return false;
+    if ((exStyle & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED))
+        return false;
+    return HasAppFrameStyle(style, exStyle);
+}
+
+inline bool IsVisibleAppWindowCandidate(DWORD style, DWORD exStyle, bool owned, bool cloaked, LONG width, LONG height)
+{
+    if (cloaked || (style & WS_CHILD) != 0 || width < 100 || height < 60)
+        return false;
+    if ((exStyle & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED))
+        return false;
+    if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_NOACTIVATE) != 0)
+        return false;
+    if ((exStyle & WS_EX_APPWINDOW) == 0 && (owned || (exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0))
+        return false;
+    if ((exStyle & WS_EX_TOPMOST) != 0 && !HasAppFrameStyle(style, exStyle))
+        return false;
+    return true;
+}
+
+inline bool IsHiddenMainWindowCandidate(bool visible, bool owned, DWORD style, DWORD exStyle, bool enabled, bool cloaked, std::wstring_view title,
                                         std::wstring_view className)
 {
-    return !visible && !owned && (exStyle & WS_EX_TOOLWINDOW) == 0 && enabled && !cloaked && !title.empty() && !IsSystemHelperWindowClass(className);
+    return !visible && !owned && HasHiddenMainWindowStyles(style, exStyle) && enabled && !cloaked && !title.empty() && !IsSystemHelperWindowClass(className);
 }
 
 struct HiddenWindow {
@@ -113,7 +144,8 @@ inline int PickHiddenMainWindow(const std::vector<HiddenWindow>& windows)
     for (int i = 0; i < int(windows.size()); ++i) {
         const HiddenWindow& w = windows[size_t(i)];
         const int64_t width = int64_t{w.rect.right} - w.rect.left, height = int64_t{w.rect.bottom} - w.rect.top;
-        if (w.owned || (w.exStyle & WS_EX_TOOLWINDOW) || !w.enabled || w.cloaked || !w.hasTitle || w.systemHelper || width < 200 || height < 150)
+        if (w.owned || !HasHiddenMainWindowStyles(w.style, w.exStyle) || !w.enabled || w.cloaked || !w.hasTitle || w.systemHelper || width < 200 ||
+            height < 150)
             continue;
         const bool captioned = (w.style & WS_CAPTION) == WS_CAPTION;
         if (best < 0 || captioned > bestCaptioned || (captioned == bestCaptioned && width * height > bestArea)) {
@@ -226,6 +258,19 @@ inline bool ParseIconResource(const std::wstring& resource, std::wstring& path, 
     return !path.empty();
 }
 
+// A browser window opened with --app=<url> (a site, not an installed web app) names the browser or its
+// profile picture as its relaunch icon; its own icon is the page's, set on the window once it loads.
+inline bool IsHostRelaunchIcon(const std::wstring& relaunchIcon)
+{
+    std::wstring path;
+    int index = 0;
+    if (!ParseIconResource(relaunchIcon, path, index))
+        return true;
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring file = Lower(slash == std::wstring::npos ? path : path.substr(slash + 1));
+    return file.ends_with(L".exe") || file.ends_with(L"profile.ico");
+}
+
 inline std::wstring NormalizePathLower(std::wstring s)
 {
     for (wchar_t& ch : s) {
@@ -233,6 +278,21 @@ inline std::wstring NormalizePathLower(std::wstring s)
             ch = L'\\';
     }
     return Lower(std::move(s));
+}
+
+inline size_t PathComponentCount(std::wstring_view lowerPath)
+{
+    size_t components = 0;
+    for (size_t i = 0; i < lowerPath.size();) {
+        while (i < lowerPath.size() && lowerPath[i] == L'\\')
+            ++i;
+        if (i >= lowerPath.size())
+            break;
+        ++components;
+        while (i < lowerPath.size() && lowerPath[i] != L'\\')
+            ++i;
+    }
+    return components;
 }
 
 inline std::wstring WpsVersionRoot(const std::wstring& lowerPath, const std::wstring& stem)
@@ -246,17 +306,39 @@ inline std::wstring WpsVersionRoot(const std::wstring& lowerPath, const std::wst
     if (verSlash == std::wstring::npos || verSlash == 0)
         return {};
     const std::wstring root = lowerPath.substr(0, verSlash);
-    size_t components = 0;
-    for (size_t i = 0; i < root.size();) {
-        while (i < root.size() && root[i] == L'\\')
-            ++i;
-        if (i >= root.size())
-            break;
-        ++components;
-        while (i < root.size() && root[i] != L'\\')
-            ++i;
-    }
-    return components >= 2 ? root : std::wstring{};
+    return PathComponentCount(root) >= 2 ? root : std::wstring{};
+}
+
+inline bool IsLauncherWrapperStem(std::wstring_view stem)
+{
+    constexpr std::array<const wchar_t*, 8> kExact = {L"launcher", L"start", L"startup", L"update", L"updater", L"bootstrap", L"boot", L"loader"};
+    if (std::ranges::any_of(kExact, [&](const wchar_t* exact) { return stem == exact; }))
+        return true;
+    constexpr std::array<const wchar_t*, 3> kSuffixes = {L"_launcher", L"-launcher", L"launcher"};
+    return std::ranges::any_of(kSuffixes, [&](const wchar_t* suffix) {
+        const std::wstring_view sv(suffix);
+        return stem.size() > sv.size() + 1 && stem.ends_with(sv);
+    });
+}
+
+inline bool IsAuxiliaryProcessStem(std::wstring_view stem)
+{
+    constexpr std::array<const wchar_t*, 9> kTokens = {L"crash", L"uninst", L"update", L"helper", L"daemon", L"service", L"cloudsvr", L"installer", L"setup"};
+    return std::ranges::any_of(kTokens, [&](const wchar_t* token) { return stem.find(token) != std::wstring_view::npos; });
+}
+
+inline bool IsInSubdirectory(std::wstring_view parentExeLower, std::wstring_view childExeLower)
+{
+    const size_t parentSlash = parentExeLower.find_last_of(L'\\');
+    if (parentSlash == std::wstring_view::npos)
+        return false;
+    const std::wstring_view parentDir = parentExeLower.substr(0, parentSlash + 1);
+    return childExeLower.starts_with(parentDir) && childExeLower.find(L'\\', parentDir.size()) != std::wstring_view::npos;
+}
+
+inline bool StemsSharePrefix(std::wstring_view stemA, std::wstring_view stemB, size_t minPrefixLen = 4)
+{
+    return (stemA.size() >= minPrefixLen && stemB.starts_with(stemA)) || (stemB.size() >= minPrefixLen && stemA.starts_with(stemB));
 }
 
 inline bool PinMatchesSubdirLauncherExe(const std::wstring& pinExePath, const std::wstring& winExePath)
@@ -268,12 +350,22 @@ inline bool PinMatchesSubdirLauncherExe(const std::wstring& pinExePath, const st
     const std::wstring pinStem = FileStem(pinLower);
     const std::wstring winStem = FileStem(winLower);
     const size_t pinSlash = pinLower.find_last_of(L'\\');
-    if (pinSlash != std::wstring::npos) {
-        const std::wstring pinDir = pinLower.substr(0, pinSlash + 1);
-        if (winLower.starts_with(pinDir) && winLower.find(L'\\', pinDir.size()) != std::wstring::npos) {
+    const size_t winSlash = winLower.find_last_of(L'\\');
+    if (pinSlash != std::wstring::npos && winSlash != std::wstring::npos) {
+        const std::wstring_view pinDir(pinLower.data(), pinSlash + 1);
+        const std::wstring_view winDir(winLower.data(), winSlash + 1);
+        if (IsInSubdirectory(pinLower, winLower)) {
             if (pinStem == L"ksolaunch" && (winStem == L"wps" || winStem == L"wpsoffice" || winStem == L"et" || winStem == L"wpp" || winStem == L"wpspdf"))
                 return true;
-            if (pinStem.size() >= 4 && winStem.starts_with(pinStem))
+            if (StemsSharePrefix(pinStem, winStem))
+                return true;
+            if (PathComponentCount(pinDir) >= 3 && IsLauncherWrapperStem(pinStem) && !IsAuxiliaryProcessStem(winStem))
+                return true;
+        }
+        if (pinDir == winDir && PathComponentCount(pinDir) >= 3 && winStem.size() >= 4 && pinStem.starts_with(winStem)) {
+            const std::wstring_view suffix(pinStem.data() + winStem.size(), pinStem.size() - winStem.size());
+            constexpr std::array<const wchar_t*, 6> kAllowed = {L"launcher", L"_launcher", L"-launcher", L"start", L"loader", L"updater"};
+            if (std::ranges::any_of(kAllowed, [&](const wchar_t* allowed) { return suffix == allowed; }))
                 return true;
         }
     }
@@ -479,6 +571,127 @@ inline void FilterWindowsToMonitor(std::vector<HWND>& windows, HMONITOR targetMo
         }
         return !OffscreenBelongsToMonitor(nullptr, normalMon, targetMonitor, primary);
     });
+}
+
+inline bool IsManifestAsciiWs(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; }
+
+inline std::string LowerManifestAscii(std::string_view s)
+{
+    std::string out(s);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    return out;
+}
+
+inline std::string NormalizeManifestRelPath(std::string_view s)
+{
+    std::string out = LowerManifestAscii(s);
+    for (char& ch : out) {
+        if (ch == '/')
+            ch = '\\';
+    }
+    size_t start = 0;
+    while (start + 1 < out.size() && out[start] == '.' && out[start + 1] == '\\')
+        start += 2;
+    return start == 0 ? out : out.substr(start);
+}
+
+inline std::string ManifestXmlAttr(std::string_view tag, std::string_view ltag, std::string_view name)
+{
+    for (size_t a = ltag.find(name); a != std::string_view::npos; a = ltag.find(name, a + 1)) {
+        if (!a || !IsManifestAsciiWs(ltag[a - 1]))
+            continue;
+        size_t v = a + name.size();
+        while (v < ltag.size() && IsManifestAsciiWs(ltag[v]))
+            ++v;
+        if (v >= ltag.size() || ltag[v] != '=')
+            continue;
+        ++v;
+        while (v < ltag.size() && IsManifestAsciiWs(ltag[v]))
+            ++v;
+        if (v < ltag.size() && (ltag[v] == '"' || ltag[v] == '\'')) {
+            const size_t q = tag.find(ltag[v], v + 1);
+            return q == std::string_view::npos ? std::string() : std::string(tag.substr(v + 1, q - v - 1));
+        }
+    }
+    return {};
+}
+
+inline bool IsVisualElementsTagName(std::string_view tagName)
+{
+    return tagName == "visualelements" || (!tagName.empty() && tagName.front() != '/' && tagName.ends_with(":visualelements"));
+}
+
+inline bool ManifestBodyHiddenFromAppList(std::string_view body, std::string_view lbody)
+{
+    for (size_t lt = lbody.find('<'); lt != std::string_view::npos; lt = lbody.find('<', lt + 1)) {
+        const size_t close = lbody.find('>', lt + 1);
+        if (close == std::string_view::npos)
+            break;
+        size_t nameEnd = lt + 1;
+        while (nameEnd < close && !IsManifestAsciiWs(lbody[nameEnd]))
+            ++nameEnd;
+        if (nameEnd >= close)
+            continue;
+        if (!IsVisualElementsTagName(lbody.substr(lt + 1, nameEnd - (lt + 1))))
+            continue;
+        if (LowerManifestAscii(ManifestXmlAttr(body.substr(lt, close - lt), lbody.substr(lt, close - lt), "applistentry")) == "none")
+            return true;
+    }
+    return false;
+}
+
+inline size_t FindNextManifestApplicationTag(std::string_view lxml, size_t from)
+{
+    for (size_t p = lxml.find("<application", from); p != std::string_view::npos; p = lxml.find("<application", p + 12)) {
+        if (p + 12 < lxml.size() && IsManifestAsciiWs(lxml[p + 12]))
+            return p;
+    }
+    return std::string_view::npos;
+}
+
+// Selects the primary non-hidden Packaged App Id from AppxManifest.xml, preferring visible entries matching relativeExe.
+inline std::string SelectPackagedAppIdFromManifest(std::string_view xml, std::string_view relativeExe)
+{
+    const std::string lxml = LowerManifestAscii(xml);
+    const std::string targetRel = NormalizeManifestRelPath(relativeExe);
+    std::string bestMatchVisible, bestVisible, bestMatchAny, bestAny;
+    for (size_t p = FindNextManifestApplicationTag(lxml, 0); p != std::string_view::npos;) {
+        const size_t close = lxml.find('>', p + 12);
+        if (close == std::string_view::npos)
+            break;
+        const bool selfClosing = close > p && lxml[close - 1] == '/';
+        const size_t bodyStart = close + 1;
+        const size_t bodyEnd =
+            selfClosing ? bodyStart : std::min({xml.size(), lxml.find("</application>", bodyStart), FindNextManifestApplicationTag(lxml, bodyStart)});
+        const std::string_view openTag = xml.substr(p, close - p), lOpenTag = std::string_view(lxml).substr(p, close - p);
+        const std::string id = ManifestXmlAttr(openTag, lOpenTag, "id");
+        const std::string exe = NormalizeManifestRelPath(ManifestXmlAttr(openTag, lOpenTag, "executable"));
+        const std::string_view body = selfClosing ? std::string_view{} : xml.substr(bodyStart, bodyEnd - bodyStart);
+        const std::string_view lBody = selfClosing ? std::string_view{} : std::string_view(lxml).substr(bodyStart, bodyEnd - bodyStart);
+        p = FindNextManifestApplicationTag(lxml, bodyEnd);
+        if (id.empty())
+            continue;
+        const bool exeMatches = !targetRel.empty() && exe == targetRel;
+        const bool hidden = ManifestBodyHiddenFromAppList(body, lBody);
+        if (exeMatches && !hidden && bestMatchVisible.empty())
+            bestMatchVisible = id;
+        if (!hidden && bestVisible.empty())
+            bestVisible = id;
+        if (exeMatches && bestMatchAny.empty())
+            bestMatchAny = id;
+        if (bestAny.empty())
+            bestAny = id;
+    }
+    if (!bestMatchVisible.empty())
+        return bestMatchVisible;
+    if (!bestVisible.empty())
+        return bestVisible;
+    if (!bestMatchAny.empty())
+        return bestMatchAny;
+    return bestAny;
 }
 
 } // namespace atrium

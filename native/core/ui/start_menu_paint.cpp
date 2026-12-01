@@ -87,7 +87,7 @@ void StartMenu::PaintFolderCard(Canvas& c, std::vector<ShapeDip>& shapes, float 
 
 void StartMenu::Paint(Canvas& c)
 {
-    visibleIcons_.clear(), tipText_.clear();
+    visibleIcons_.clear(), tipText_.clear(), tipRect_ = {};
     const Theme& t = c.theme;
     const double now = c.now;
     hits_.clear();
@@ -298,18 +298,25 @@ void StartMenu::PaintTileFace(Canvas& c, const Theme& t, const Tile& tile, D2D1_
         PaintTileNaming(c, t, tile, r, lr);
         return;
     }
+    const bool allowTip = !drag_.on && !menuOpen_ && !powerOpen_ && !sizing_ && !naming_ && !folderClosing_ && std::fabs(pageShown_ - float(page_)) <= 0.01f &&
+                          (folder_ < 0 || (folderGrow_ >= 0.99f && std::fabs(folderPageShown_ - float(folderPage_)) <= 0.01f));
+    const bool tileCanTip = allowTip && hover_ == id && id != L"#carried" && (folder_ < 0 || id.starts_with(L"fapp:")) && !tile.name.empty();
     if (hideLabel) {
-        if (hover_ == id && id != L"#carried" && (folder_ < 0 || id.starts_with(L"fapp:")) && !tile.name.empty()) {
+        if (tileCanTip) {
             tipText_ = tile.name;
             tipRect_ = D2D1::RectF(r.left, ir.bottom + 4, r.right, r.bottom);
         }
         return;
     }
     const bool twoLines = 2.f * (c.Caret(L"A", lr, LabelSize(), DWRITE_FONT_WEIGHT_NORMAL, 0).bottom - lr.top) <= (lr.bottom - lr.top) + 0.5f;
+    const bool showTip = tileCanTip && c.TextWidth(tile.name, LabelSize()) > (lr.right - lr.left) &&
+                         (!twoLines || c.Caret(tile.name, lr, LabelSize(), DWRITE_FONT_WEIGHT_NORMAL, tile.name.size()).bottom > lr.bottom + 0.5f);
+    if (showTip) {
+        tipText_ = tile.name;
+        tipRect_ = lr;
+        return;
+    }
     c.Text(tile.name, lr, LabelSize(), t.text, DWRITE_FONT_WEIGHT_NORMAL, 1, twoLines);
-    if (hover_ == id && id != L"#carried" && (folder_ < 0 || id.starts_with(L"fapp:")) && c.TextWidth(tile.name, LabelSize()) > (lr.right - lr.left) &&
-        (!twoLines || c.Caret(tile.name, lr, LabelSize(), DWRITE_FONT_WEIGHT_NORMAL, tile.name.size()).bottom > lr.bottom + 0.5f))
-        tipText_ = tile.name, tipRect_ = lr;
 }
 
 // The tiles, cols x rows per page; pages slide sideways. Tiles glide to new

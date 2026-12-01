@@ -45,6 +45,9 @@ bool IsCustomMenuStyle(HWND hwnd, const wchar_t* cls)
            _wcsicmp(cls, L"tooltips_class32") != 0;
 }
 
+constexpr UINT kMenuFollowMs = 30000; // a moved menu is followed until it closes, at most this long
+constexpr int kMaxMenuMoves = 8;      // and moved back at most this often (an app that fights forever wins)
+
 struct MenuFollow {
     HWINEVENTHOOK hook = nullptr;
     POINT at{}, placed{};
@@ -82,6 +85,10 @@ bool FollowStillValid()
 {
     if (GetTickCount64() > g_follow.until)
         return StopFollow(), false;
+    // Once a menu has been moved, it is followed until it closes: pointing at it or using its
+    // keys is expected, and some apps (Qt's WPS sync assistant, #142) move it back on hover.
+    if (g_follow.menu)
+        return IsWindow(g_follow.menu) && IsWindowVisible(g_follow.menu) ? true : (StopFollow(), false);
     constexpr int kKeys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_RETURN, VK_ESCAPE, VK_SPACE};
     const bool keyDown = std::ranges::any_of(kKeys, [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; });
     LASTINPUTINFO input{sizeof(input)};
@@ -127,7 +134,7 @@ void AdjustMovedMenu(HWND hwnd)
     RECT r{};
     if (hwnd != g_follow.menu || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &r))
         return;
-    if ((std::abs(r.left - g_follow.placed.x) > 2 || std::abs(r.top - g_follow.placed.y) > 2) && g_follow.moves < 3) {
+    if ((std::abs(r.left - g_follow.placed.x) > 2 || std::abs(r.top - g_follow.placed.y) > 2) && g_follow.moves < kMaxMenuMoves) {
         const POINT p = MenuPlace(g_follow.at, r.right - r.left, r.bottom - r.top);
         g_follow.placed = p, ++g_follow.moves;
         SetWindowPos(hwnd, nullptr, p.x, p.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -156,16 +163,20 @@ void PlaceInitialFollowedMenu(HWND hwnd, DWORD pid, const wchar_t* name, const w
         return;
     }
     Log(L"tray: %s's menu (%s) moved from %ld,%ld to %ld,%ld", name, cls, r.left, r.top, p.x, p.y);
-    g_follow.menu = hwnd, g_follow.pid = pid, g_follow.placed = p, g_follow.moves = 0, g_follow.until = GetTickCount64() + 800;
+    g_follow.menu = hwnd, g_follow.pid = pid, g_follow.placed = p, g_follow.moves = 0, g_follow.until = GetTickCount64() + kMenuFollowMs;
     if (g_follow.timer)
         KillTimer(nullptr, g_follow.timer);
-    g_follow.timer = SetTimer(nullptr, 0, 800, FollowExpired);
+    g_follow.timer = SetTimer(nullptr, 0, kMenuFollowMs, FollowExpired);
     if (!g_follow.timer)
         StopFollow();
 }
 
 void CALLBACK MenuShown(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD)
 {
+    if (event == EVENT_OBJECT_HIDE && hwnd && hwnd == g_follow.menu && idObject == OBJID_WINDOW) {
+        StopFollow();
+        return;
+    }
     if ((event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_LOCATIONCHANGE) || !FollowStillValid())
         return;
     if (!hwnd || idObject != OBJID_WINDOW || idChild != CHILDID_SELF || (!g_follow.menu && event != EVENT_OBJECT_SHOW))

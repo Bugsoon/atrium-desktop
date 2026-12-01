@@ -183,6 +183,9 @@ public:
     SystemChrome& operator=(const SystemChrome&) = delete;
 
     void SetTaskbarHidden(bool hidden);
+    // How the taskbars are hidden: false hides their windows, true leaves them visible with an
+    // empty window region (invisible and click-through). Takes effect at once while hidden.
+    void SetTaskbarClear(bool clear);
     void SetBannersHidden(bool hidden);
     // Hides the taskbars again if Explorer has shown them (a restart of
     // Explorer, a display change); follows the user turning Do Not Disturb off.

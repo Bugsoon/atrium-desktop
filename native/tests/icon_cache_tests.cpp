@@ -4,10 +4,16 @@
 #include "shell/shell_icon.h"
 #include "ui/launchpad_page_ids.h"
 
+#include <objbase.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -114,7 +120,178 @@ void CheckSquircleMask()
     Check(!IsFullBleedSquareIcon(xShape) && ApplySquircleMaskIfFullBleed(xShape).Bytes() == xShape.Bytes(), "#135: X-shaped bitmap left untouched");
 }
 
+struct ScopedEnvVar {
+    const wchar_t* name;
+    explicit ScopedEnvVar(const wchar_t* n, const wchar_t* val) : name(n) { SetEnvironmentVariableW(name, val); }
+    ~ScopedEnvVar() { SetEnvironmentVariableW(name, nullptr); }
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+};
+
+struct ScopedCom {
+    bool owned = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    ScopedCom() = default;
+    ScopedCom(const ScopedCom&) = delete;
+    ScopedCom& operator=(const ScopedCom&) = delete;
+    ~ScopedCom()
+    {
+        if (owned)
+            CoUninitialize();
+    }
+};
+
+struct ScopedTempFile {
+    std::wstring path;
+    explicit ScopedTempFile(std::wstring p = {}) : path(std::move(p)) {}
+    ScopedTempFile(const ScopedTempFile&) = delete;
+    ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+    ~ScopedTempFile()
+    {
+        if (!path.empty())
+            DeleteFileW(path.c_str());
+    }
+};
+
+bool EndsWithInsensitive(const std::wstring& s, const wchar_t* suffix)
+{
+    const size_t suffixLen = wcslen(suffix);
+    return s.size() >= suffixLen && _wcsicmp(s.c_str() + s.size() - suffixLen, suffix) == 0;
+}
+
+bool WriteTempShortcut(const std::wstring& lnkPath, const wchar_t* targetPath, const wchar_t* iconPath, int iconIndex)
+{
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) || !link)
+        return false;
+    bool ok = true;
+    if (targetPath && *targetPath)
+        ok = SUCCEEDED(link->SetPath(targetPath));
+    if (ok && iconPath && *iconPath)
+        ok = SUCCEEDED(link->SetIconLocation(iconPath, iconIndex));
+    IPersistFile* file = nullptr;
+    if (ok && SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file))) && file) {
+        ok = SUCCEEDED(file->Save(lnkPath.c_str(), TRUE));
+        file->Release();
+    } else {
+        ok = false;
+    }
+    link->Release();
+    return ok;
+}
+
+void CheckExpandEnvPath()
+{
+    using namespace atrium;
+    Check(ExpandEnvPath(L"").empty(), "ExpandEnvPath handles empty path");
+    const std::wstring plain = L"C:\\Program Files\\Atrium\\app.exe";
+    Check(ExpandEnvPath(plain) == plain, "ExpandEnvPath returns path without '%' unchanged");
+
+    const std::wstring explorer = ExpandEnvPath(L"%SystemRoot%\\explorer.exe");
+    Check(explorer.find(L'%') == std::wstring::npos && EndsWithInsensitive(explorer, L"\\explorer.exe") && HasEmbeddedExeIcon(explorer),
+          "ExpandEnvPath expands %SystemRoot%\\explorer.exe");
+
+    const std::wstring unset = L"%ATRIUM_UNSET_ENV_VAR_XYZ_987%\\app.exe";
+    Check(ExpandEnvPath(unset) == unset, "ExpandEnvPath leaves unset env placeholder intact");
+
+    const std::wstring longVal(900, L'A');
+    ScopedEnvVar env(L"ATRIUM_TEST_LONG_ENV", longVal.c_str());
+    const std::wstring expandedLong = ExpandEnvPath(L"%ATRIUM_TEST_LONG_ENV%\\sub\\app.exe");
+    Check(expandedLong == longVal + L"\\sub\\app.exe", "ExpandEnvPath dynamically expands strings longer than MAX_PATH * 2");
+}
+
+void CheckVirtualShellTarget()
+{
+    using namespace atrium;
+    Check(IsVirtualShellTarget(L"shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), "IsVirtualShellTarget detects shell:AppsFolder prefix");
+    Check(IsVirtualShellTarget(L"SHELL:RecycleBinFolder"), "IsVirtualShellTarget is case-insensitive for SHELL:");
+    Check(IsVirtualShellTarget(L"Shell:Desktop"), "IsVirtualShellTarget is case-insensitive for Shell:");
+    Check(IsVirtualShellTarget(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), "IsVirtualShellTarget detects ::{ prefix");
+
+    Check(!IsVirtualShellTarget(L""), "IsVirtualShellTarget rejects empty string");
+    Check(!IsVirtualShellTarget(L"C:\\Windows\\explorer.exe"), "IsVirtualShellTarget rejects drive path");
+    Check(!IsVirtualShellTarget(L"C:\\shell:AppsFolder\\app.exe"), "IsVirtualShellTarget requires prefix position");
+    Check(!IsVirtualShellTarget(L"shell"), "IsVirtualShellTarget rejects bare 'shell' without colon");
+    Check(!IsVirtualShellTarget(L"::"), "IsVirtualShellTarget rejects bare '::' without '{'");
+}
+
+void CheckShellLinkAndPinUsability()
+{
+    using namespace atrium;
+    Check(!PinPathHasUsableIcon(L""), "PinPathHasUsableIcon rejects empty path");
+    Check(!PinPathHasUsableIcon(L"C:\\NonExistent\\missing_binary_12345.exe"), "PinPathHasUsableIcon rejects missing .exe");
+    Check(PinPathHasUsableIcon(L"%SystemRoot%\\explorer.exe"), "PinPathHasUsableIcon accepts explorer.exe");
+    Check(PinPathHasUsableIcon(L"shell:AppsFolder\\SomeApp!App"), "PinPathHasUsableIcon allows virtual shell target");
+    Check(!PinPathHasUsableIcon(L"C:\\NonExistent\\missing_shortcut_12345.lnk"), "PinPathHasUsableIcon rejects missing .lnk");
+
+    const ShellLinkInfo nonLink = ReadShellLinkInfo(L"C:\\Windows\\explorer.exe");
+    Check(!nonLink.loaded && nonLink.targetPath.empty() && nonLink.iconLocation.empty(), "ReadShellLinkInfo rejects non-.lnk path");
+
+    Check(!HasUsablePinLinkIcon(ShellLinkInfo{}), "HasUsablePinLinkIcon rejects unloaded link");
+    Check(!HasUsablePinLinkIcon(ShellLinkInfo{L"C:\\NonExistent\\missing.exe", L"", 0, true}),
+          "HasUsablePinLinkIcon rejects iconless .exe target without custom iconLocation");
+    Check(!HasUsablePinLinkIcon(ShellLinkInfo{L"C:\\NonExistent\\missing.exe", L"C:\\NonExistent\\missing.dll", -1, true}),
+          "HasUsablePinLinkIcon rejects .dll iconLocation without embedded icons");
+    Check(HasUsablePinLinkIcon(ShellLinkInfo{L"C:\\NonExistent\\missing.exe", L"C:\\Icons\\custom.ico", 0, true}),
+          "HasUsablePinLinkIcon accepts non-PE custom iconLocation");
+    Check(HasUsablePinLinkIcon(ShellLinkInfo{L"", L"", 0, true}), "HasUsablePinLinkIcon allows loaded virtual link");
+
+    ScopedCom com;
+    const ShellLinkInfo missingLink = ReadShellLinkInfo(L"C:\\NonExistent\\missing_shortcut_12345.lnk");
+    Check(!missingLink.loaded, "ReadShellLinkInfo returns loaded=false for missing .lnk");
+
+    wchar_t tempDir[MAX_PATH]{};
+    const DWORD dirLen = GetTempPathW(ARRAYSIZE(tempDir), tempDir);
+    if (dirLen > 0 && dirLen < ARRAYSIZE(tempDir)) {
+        const std::wstring base = std::wstring(tempDir) + L"atrium_icon_test_" + std::to_wstring(GetCurrentProcessId());
+        ScopedTempFile lnkWithTarget{base + L"_target.lnk"};
+        if (WriteTempShortcut(lnkWithTarget.path, L"%SystemRoot%\\explorer.exe", L"%SystemRoot%\\System32\\imageres.dll", -109)) {
+            const ShellLinkInfo info = ReadShellLinkInfo(lnkWithTarget.path);
+            Check(info.loaded, "ReadShellLinkInfo loads created .lnk");
+            Check(info.targetPath.find(L'%') == std::wstring::npos && EndsWithInsensitive(info.targetPath, L"\\explorer.exe"),
+                  "ReadShellLinkInfo expands targetPath");
+            Check(info.iconLocation.find(L'%') == std::wstring::npos && EndsWithInsensitive(info.iconLocation, L"\\imageres.dll"),
+                  "ReadShellLinkInfo expands iconLocation");
+            Check(info.iconIndex == -109, "ReadShellLinkInfo preserves negative iconIndex");
+            Check(AppExecutable(lnkWithTarget.path) == info.targetPath, "AppExecutable matches ReadShellLinkInfo.targetPath");
+            Check(HasUsablePinLinkIcon(info) && PinPathHasUsableIcon(lnkWithTarget.path), "PinPathHasUsableIcon accepts valid .lnk");
+        }
+
+        ScopedTempFile lnkIconOnly{base + L"_icononly.lnk"};
+        if (WriteTempShortcut(lnkIconOnly.path, nullptr, L"%SystemRoot%\\System32\\imageres.dll", -109)) {
+            const ShellLinkInfo info = ReadShellLinkInfo(lnkIconOnly.path);
+            Check(info.loaded && info.targetPath.empty() && EndsWithInsensitive(info.iconLocation, L"\\imageres.dll") && info.iconIndex == -109,
+                  "ReadShellLinkInfo preserves custom iconLocation when targetPath is empty");
+            Check(HasUsablePinLinkIcon(info) && PinPathHasUsableIcon(lnkIconOnly.path),
+                  "PinPathHasUsableIcon accepts .lnk with custom iconLocation even without targetPath");
+        }
+    }
+}
+
 } // namespace
+
+void CheckUnplatedAssetPick()
+{
+    using atrium::PickUnplatedAsset;
+    const std::vector<std::wstring> names = {
+        L"StoreLogo.scale-100.png",
+        L"Square44x44Logo.scale-200.png",
+        L"Square44x44Logo.targetsize-16.png",
+        L"Square44x44Logo.targetsize-64.png",
+        L"Square44x44Logo.targetsize-16_altform-unplated.png",
+        L"Square44x44Logo.targetsize-64_altform-unplated.png",
+        L"Square44x44Logo.targetsize-256_altform-unplated.png",
+        L"Square44x44Logo.targetsize-48_altform-lightunplated.png",
+        L"Square44x44Logo.targetsize-96_altform-unplated_contrast-black.png",
+    };
+    Check(PickUnplatedAsset(names, L"Square44x44Logo", 48) == 5, "unplated: smallest unplated asset covering the size");
+    Check(PickUnplatedAsset(names, L"Square44x44Logo", 16) == 4, "unplated: exact size");
+    Check(PickUnplatedAsset(names, L"Square44x44Logo", 512) == 6, "unplated: largest when none covers the size");
+    Check(PickUnplatedAsset({L"Square44x44Logo.targetsize-48_altform-lightunplated.png"}, L"Square44x44Logo", 32) == 0,
+          "unplated: lightunplated when it is the only transparent one");
+    Check(PickUnplatedAsset({L"Square44x44Logo.targetsize-64.png", L"Square44x44Logo.scale-200.png"}, L"Square44x44Logo", 32) == -1,
+          "unplated: plated assets never qualify");
+    Check(PickUnplatedAsset({L"SmallTile.targetsize-64_altform-unplated.png"}, L"Square44x44Logo", 32) == -1, "unplated: another logo's asset");
+}
 
 int main()
 {
@@ -189,6 +366,10 @@ int main()
           "ExpandLaunchpadPageIds expands #system into its first 9 apps");
 
     CheckSquircleMask();
+    CheckExpandEnvPath();
+    CheckVirtualShellTarget();
+    CheckShellLinkAndPinUsability();
+    CheckUnplatedAssetPick();
 
     return g_failures ? 1 : 0;
 }

@@ -56,11 +56,21 @@ bool CheckIsRemotePath()
            Require(!IsRemotePath(L""), "empty path is not remote");
 }
 
+bool CheckParentDirectoryPath()
+{
+    return Require(ParentDirectoryPath(L"C:\\a.exe") == L"C:\\", "ParentDirectoryPath preserves standard drive root backslash") &&
+           Require(ParentDirectoryPath(L"E:/b.exe") == L"E:/", "ParentDirectoryPath preserves forward-slash drive root") &&
+           Require(ParentDirectoryPath(L"\\\\?\\F:\\c.exe") == L"\\\\?\\F:\\", "ParentDirectoryPath preserves extended drive root backslash") &&
+           Require(ParentDirectoryPath(L"\\\\.\\G:\\d.exe") == L"\\\\.\\G:\\", "ParentDirectoryPath preserves device drive root backslash") &&
+           Require(ParentDirectoryPath(L"D:\\Dir\\app.exe") == L"D:\\Dir", "ParentDirectoryPath strips file name from directory path") &&
+           Require(ParentDirectoryPath(L"relative.exe").empty(), "ParentDirectoryPath returns empty for relative filename without slash");
+}
+
 } // namespace
 
 int main()
 {
-    if (!CheckFoldCase() || !CheckPaths() || !CheckIsRemotePath())
+    if (!CheckFoldCase() || !CheckPaths() || !CheckIsRemotePath() || !CheckParentDirectoryPath())
         return 1;
     std::cout << "win32 path: all checks passed\n";
     return 0;

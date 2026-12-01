@@ -37,6 +37,7 @@
 #include "ui/glass_menu.h"
 #include "ui/ime_bubble.h"
 #include "ui/notifications.h"
+#include "shell/games.h"
 #include "ui/stage_manager.h"
 #include "ui/start_menu.h"
 #include "ui/tray_panel.h"
@@ -46,6 +47,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace atrium {
 
@@ -87,11 +89,36 @@ std::optional<RECT> GenieIconTarget(HWND window)
     return icon;
 }
 
+// Games seen running join Stage Manager's exclusions (stageExcluded), so the settings app lists them.
+// A window is looked at once; an entry the user removed comes back the next time the game runs.
+void RecordGames(const std::vector<TaskItem>& all)
+{
+    static std::unordered_set<HWND> looked;
+    if (looked.size() > 4096)
+        looked.clear();
+    std::vector<std::wstring> found;
+    for (const TaskItem& t : all)
+        for (HWND h : t.windows)
+            if (looked.insert(h).second)
+                if (std::wstring entry = GameListEntry(h); !entry.empty() && std::ranges::find(found, entry) == found.end())
+                    found.push_back(std::move(entry));
+    if (found.empty() || !g_app.server)
+        return;
+    g_app.server->Modify([&](Settings& s) {
+        for (const std::wstring& entry : found)
+            if (std::ranges::none_of(s.stageExcluded, [&](const std::wstring& e) { return _wcsicmp(e.c_str(), entry.c_str()) == 0; })) {
+                s.stageExcluded.push_back(entry);
+                Log(L"stage: the game %s joins the excluded apps", entry.c_str());
+            }
+    });
+}
+
 void OnTasksChanged()
 {
     const double t0 = ClockMs();
     WithdrawForegroundMessenger(g_app.alerts, g_app.notes.get());
     const std::vector<TaskItem> all = g_app.tasks->Snapshot(true);
+    RecordGames(all);
     if (g_app.stage)
         g_app.stage->Update(all);
     if (g_app.trayPanel)
@@ -385,14 +412,10 @@ void SetWidgetsModule(bool on)
     g_app.server->Modify([on](Settings& s) { s.widgets = on; });
 }
 
-// Stage Manager from the bar (its menu, the control centre); the widgets go to the other side.
+// Stage Manager from the bar (its menu, the control centre); the widgets keep their side and leave the strip room.
 void SetStageManager(bool on)
 {
-    g_app.server->Modify([on](Settings& s) {
-        s.stageManager = on;
-        if (on)
-            s.widgetsOnRight = !s.stageOnRight;
-    });
+    g_app.server->Modify([on](Settings& s) { s.stageManager = on; });
 }
 
 AppMenuEnv MenuEnv()
@@ -500,6 +523,7 @@ void InitializeSubsystems(HINSTANCE instance, Settings& settings)
             GenieSceneSnapshot secScene = scene;
             secScene.overlayHwnd = nullptr;
             secScene.cutoutRects.clear();
+            secScene.primes.clear();
             sec->SubmitBarGenieOverlay(std::move(secScene));
         }
     };

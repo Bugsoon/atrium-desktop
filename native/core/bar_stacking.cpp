@@ -40,6 +40,15 @@ bool IgnoredCover(HWND w)
     const HWND fg = GetForegroundWindow();
     if (ShouldIgnoreTopmostCover(cls, style, ex, fg && w == fg, fg && GetWindow(w, GW_OWNER) == fg))
         return true;
+    // The window in front over its whole screen (a screenshot tool's capture layer, a topmost full-screen
+    // app) has the screen: the bar does not push itself over it (#264). A game keeps its own rules (the bar
+    // summoned over it with the Win key stays up).
+    RECT r{};
+    MONITORINFO mi{sizeof(mi)};
+    if (fg && (w == fg || GetWindow(w, GW_OWNER) == fg) && !IsGameWindow(w) && GetWindowRect(w, &r) &&
+        GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi) && r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top &&
+        r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom)
+        return true;
     BOOL cloaked = FALSE;
     DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
     return cloaked != FALSE;

@@ -13,6 +13,26 @@ struct IWICImagingFactory;
 
 namespace atrium {
 
+struct ShellLinkInfo {
+    std::wstring targetPath;
+    std::wstring iconLocation;
+    int iconIndex = 0;
+    bool loaded = false;
+};
+
+// Expands %VAR% environment placeholders dynamically without fixed-buffer truncation.
+std::wstring ExpandEnvPath(const std::wstring& path);
+// True when `parsingName` is a virtual shell target ("shell:..." or "::{...}").
+bool IsVirtualShellTarget(const std::wstring& parsingName);
+// Inspects a .lnk shortcut once to extract its expanded target (with app/ launcher check) and icon location.
+ShellLinkInfo ReadShellLinkInfo(const std::wstring& linkPath);
+// Loads an icon for a pre-inspected .lnk shortcut without reopening CLSID_ShellLink.
+bool LoadShellLinkImage(const std::wstring& parsingName, const ShellLinkInfo& linkInfo, int sizePx, IconImage& out);
+// True when a pre-inspected .lnk carries a usable custom icon or resolves to an icon-bearing target.
+bool HasUsablePinLinkIcon(const ShellLinkInfo& linkInfo);
+// Rejects an .exe (or a .lnk to an iconless .exe without a custom icon location) before shell fallback.
+bool PinPathHasUsableIcon(const std::wstring& pinPath);
+
 // Icon of a shell item (a path or "shell:AppsFolder\\<id>") through
 // IShellItemImageFactory, square, premultiplied. Blocking; call it off the UI
 // thread. COM must be initialised on the calling thread.
@@ -40,6 +60,15 @@ bool HasEmbeddedExeIcon(const std::wstring& path);
 bool IsFullBleedSquareIcon(const IconImage& img);
 // Applies a G3 continuous-corner alpha mask when `img` is a full-bleed square icon; leaves other icons untouched.
 IconImage ApplySquircleMaskIfFullBleed(const IconImage& img);
+// The package asset to use for a packaged app's icon (#245). `base` is the manifest's logo file
+// name without extension ("Square44x44Logo"); `names` are the files next to it. Only
+// altform-unplated assets (then altform-lightunplated) qualify, never contrast-* ones: the
+// plated logo is drawn on the tile colour, which Windows' own taskbar does not use. Of the
+// targetsize-N assets, the smallest with N >= sizePx (else the largest); -1 when none qualifies.
+int PickUnplatedAsset(const std::vector<std::wstring>& names, const std::wstring& base, int sizePx);
+// A packaged app's transparent (unplated) icon read from its package, the one Windows' taskbar
+// shows, instead of the shell's tile-plated one. `aumid` is "<family>!<app id>".
+bool LoadUnplatedPackageIcon(const std::wstring& aumid, int sizePx, IconImage& out);
 inline bool IsLink(const std::wstring& path) { return path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".lnk") == 0; }
 
 } // namespace atrium

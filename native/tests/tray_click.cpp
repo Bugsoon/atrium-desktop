@@ -257,6 +257,8 @@ void TestRecordPidAndPopupPolicies()
     Check(IsHoverPopupStyle(WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, false, {100, 100, 500, 400}, work), "toolwindow hover popup accepted");
     Check(IsHoverPopupStyle(WS_POPUP, 0, true, {100, 100, 300, 300}, work), "native #32768 accepted");
     Check(!IsHoverPopupStyle(WS_POPUP | WS_MINIMIZEBOX, 0, false, {100, 100, 400, 300}, work), "window with minimize button rejected");
+    Check(IsHoverPopupStyle(0x160A0000, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, false, {1333, 511, 1623, 841}, work),
+          "WeChat 4 hover preview (Qt tool window with a minimize bit) accepted");
     Check(!IsHoverPopupStyle(WS_POPUP, WS_EX_APPWINDOW, false, {100, 100, 400, 300}, work), "app window rejected");
     Check(!IsHoverPopupStyle(WS_POPUP, 0, false, {0, 0, 2200, 1600}, work), "oversized window rejected as hover popup");
 }

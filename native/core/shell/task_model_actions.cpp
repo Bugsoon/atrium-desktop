@@ -1,6 +1,7 @@
 // TaskModel launch, activation, window restore, termination, and Windows pin import actions.
 
 #include "shell/task_model_impl.h"
+#include "shell/games.h"
 #include "shell/messengers.h"
 #include "shell/task_rules.h"
 
@@ -226,7 +227,10 @@ void TaskModel::Impl::Activate(const std::wstring& key, HMONITOR monitor)
     bool inGroup = fg && std::ranges::find(windows, fg) != windows.end();
     if (windows.size() == 1) {
         HWND w = windows[0];
-        if (inGroup && !IsIconic(w))
+        // A game filling its screen stays up: the bar over it (the Win key) never sends it down.
+        if (inGroup && !IsIconic(w) && GameInFront(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST)))
+            Log(L"tasks: %p is a game in front: not minimized", w);
+        else if (inGroup && !IsIconic(w))
             Minimize(w);
         else
             BringToFront(w);
