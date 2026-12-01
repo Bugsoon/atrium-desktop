@@ -52,6 +52,7 @@ add_library(atrium_core_lib STATIC
     localization.cpp
     shell/ime_status.cpp
     shell/keyboard_hook.cpp
+    shell/pipe_io.cpp
     shell/process_integrity.cpp
     shell/shell_icon.cpp
     shell/task_launch.cpp

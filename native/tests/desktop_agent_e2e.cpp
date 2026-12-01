@@ -1,3 +1,4 @@
+#include "settings.h"
 #include "shell/desktop_agent_client.h"
 #include "shell/desktop_agent_host.h"
 #include "shell/desktop_agent_ipc.h"
@@ -114,7 +115,7 @@ HANDLE SpawnE2EHelperProcess(const std::wstring& args, winrt::handle* trackOut, 
     const std::wstring exe = ModulePath();
     if (exe.empty())
         return errOut = ERROR_FILE_NOT_FOUND, nullptr;
-    std::wstring cmdLine = L"\"" + exe + L"\" " + args;
+    std::wstring cmdLine = L"\"" + exe + L"\" " + args + DataDirectoryArgs();
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))

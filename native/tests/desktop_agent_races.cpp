@@ -1,3 +1,4 @@
+#include "settings.h"
 #include "shell/desktop_agent_client.h"
 #include "shell/desktop_agent_host.h"
 #include "shell/desktop_agent_ipc.h"
@@ -70,8 +71,8 @@ HANDLE SpawnRaceChild(uint64_t gen, const std::wstring& cmdPipe, const std::wstr
     const std::wstring exe = ModulePath();
     if (exe.empty())
         return errOut = ERROR_FILE_NOT_FOUND, nullptr;
-    std::wstring cmdLine =
-        L"\"" + exe + L"\" --race-evt-child " + std::to_wstring(gen) + L" \"" + cmdPipe + L"\" \"" + evtPipe + L"\" \"" + nonce + L"\" \"" + sentEvt + L"\"";
+    std::wstring cmdLine = L"\"" + exe + L"\" --race-evt-child " + std::to_wstring(gen) + L" \"" + cmdPipe + L"\" \"" + evtPipe + L"\" \"" + nonce + L"\" \"" +
+                           sentEvt + L"\"" + DataDirectoryArgs();
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
