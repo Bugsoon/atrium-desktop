@@ -99,6 +99,7 @@ add_library(atrium_core_lib STATIC
     shell/jump_list.cpp
     shell/folder_stacks.cpp
     shell/file_box_fs.cpp
+    shell/file_box_transfer.cpp
     shell/file_box_watch.cpp
     shell/file_box_sysicons.cpp
     shell/wechat_source.cpp
@@ -159,6 +160,7 @@ add_library(atrium_core_lib STATIC
     ui/widget_filebox_face.cpp
     ui/widget_filebox.cpp
     ui/widget_filebox_drawer.cpp
+    ui/widget_filebox_input.cpp
     ui/widget_filebox_menu.cpp
     shell/notification_listener.cpp
     shell/usb_volume.cpp

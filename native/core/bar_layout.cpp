@@ -229,8 +229,7 @@ void Bar::FitAppStrip(LayoutMetrics& m, float scale, int screenW, int maxW, int 
     int bp = initPlate, bg = initGap;
     bool bmore = false;
     const int bn = fitCount(pinned, bp, bg, bmore);
-    m.baseBarW = std::max(st.autoWidth ? std::min(contentWidth(bn, bp, bg, bmore), maxW) : maxW,
-                          std::min(contentWidth(0, bp, bg, bmore), screenW));
+    m.baseBarW = std::max(st.autoWidth ? std::min(contentWidth(bn, bp, bg, bmore), maxW) : maxW, std::min(contentWidth(0, bp, bg, bmore), screenW));
 }
 
 Bar::LayoutMetrics Bar::ComputeLayoutMetrics(const RelayoutTarget& target)

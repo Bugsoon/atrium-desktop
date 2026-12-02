@@ -42,10 +42,7 @@ struct ShellIdListDataObject : winrt::implements<ShellIdListDataObject, IDataObj
 
     ShellIdListDataObject(CLIPFORMAT f, std::vector<uint8_t> buf) : fmt(f), bytes(std::move(buf)) {}
 
-    bool Matches(const FORMATETC* pfe) const
-    {
-        return pfe && fmt != 0 && pfe->cfFormat == fmt && (pfe->tymed & TYMED_HGLOBAL) != 0;
-    }
+    bool Matches(const FORMATETC* pfe) const { return pfe && fmt != 0 && pfe->cfFormat == fmt && (pfe->tymed & TYMED_HGLOBAL) != 0; }
 
     HRESULT __stdcall GetData(FORMATETC* pfe, STGMEDIUM* psm) override
     {
@@ -105,8 +102,7 @@ bool TestMetadataAndParsing()
     return Require(p1 == DesktopSystemIcon::ThisPc, "parse lowercase This PC CLSID") &&
            Require(p2 == DesktopSystemIcon::RecycleBin, "parse shell::: Recycle Bin CLSID") &&
            Require(p3 == DesktopSystemIcon::ControlPanel, "parse category Control Panel CLSID with suffix") &&
-           Require(p4 == DesktopSystemIcon::Network, "parse legacy Network CLSID") &&
-           Require(p5 == DesktopSystemIcon::UserFiles, "parse User's Files CLSID") &&
+           Require(p4 == DesktopSystemIcon::Network, "parse legacy Network CLSID") && Require(p5 == DesktopSystemIcon::UserFiles, "parse User's Files CLSID") &&
            Require(pProfile == DesktopSystemIcon::UserFiles, "parse UserProfileDir match when provided") &&
            Require(!pNonDesktopProfile.has_value(), "plain profile folder without override does not match UserFiles") &&
            Require(!pOther.has_value(), "regular desktop file does not match any system icon");
@@ -169,7 +165,7 @@ bool TestShellIconsAndCidaExtraction()
     std::memcpy(cidaBuf.data(), &cidl, sizeof(cidl));
     std::memcpy(cidaBuf.data() + sizeof(UINT), offsets.data(), offsets.size() * sizeof(UINT));
 
-    const CLIPFORMAT fmt = CLIPFORMAT(RegisterClipboardFormatW(L"Shell IDList Array"));
+    const auto fmt = CLIPFORMAT(RegisterClipboardFormatW(L"Shell IDList Array"));
     auto dataObj = winrt::make<ShellIdListDataObject>(fmt, std::move(cidaBuf));
     const std::vector<DesktopSystemIcon> extracted = ExtractDesktopSystemIconsFromDataObject(dataObj.get());
 

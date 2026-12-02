@@ -132,7 +132,7 @@ std::wstring_view ExtractGuidFromParsingName(std::wstring_view raw)
 
 bool EqualAsciiIgnoreCase(std::wstring_view a, std::wstring_view b)
 {
-    return a.size() == b.size() && _wcsnicmp(a.data(), b.data(), a.size()) == 0;
+    return std::ranges::equal(a, b, [](wchar_t x, wchar_t y) { return std::towlower(static_cast<wint_t>(x)) == std::towlower(static_cast<wint_t>(y)); });
 }
 
 std::wstring QueryShellDisplayName(const std::wstring& parsingName)
@@ -153,8 +153,7 @@ std::wstring QueryShellDisplayName(const std::wstring& parsingName)
 const std::vector<DesktopSystemIcon>& AllDesktopSystemIcons()
 {
     static const std::vector<DesktopSystemIcon> kAll = {
-        DesktopSystemIcon::ThisPc, DesktopSystemIcon::RecycleBin, DesktopSystemIcon::ControlPanel,
-        DesktopSystemIcon::Network, DesktopSystemIcon::UserFiles,
+        DesktopSystemIcon::ThisPc, DesktopSystemIcon::RecycleBin, DesktopSystemIcon::ControlPanel, DesktopSystemIcon::Network, DesktopSystemIcon::UserFiles,
     };
     return kAll;
 }
@@ -250,7 +249,7 @@ std::vector<DesktopSystemIcon> ExtractDesktopSystemIconsFromDataObject(IDataObje
     std::vector<DesktopSystemIcon> result;
     if (!data)
         return result;
-    static const CLIPFORMAT kShellIdListFmt = CLIPFORMAT(RegisterClipboardFormatW(L"Shell IDList Array"));
+    static const auto kShellIdListFmt = CLIPFORMAT(RegisterClipboardFormatW(L"Shell IDList Array"));
     if (kShellIdListFmt == 0)
         return result;
 

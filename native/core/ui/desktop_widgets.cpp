@@ -48,7 +48,8 @@ DesktopWidgets::DesktopWidgets(HINSTANCE instance)
       topmostFloor_(CreateLayerHelper(instance, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"Atrium Topmost Floor")),
       weather_(std::make_unique<WeatherSource>(host_, WM_WIDGET_WEATHER)),
       bluetooth_(std::make_unique<BluetoothBatteries>(host_, WM_WIDGET_BLUETOOTH)),
-      network_(std::make_unique<NetworkMonitor>())
+      network_(std::make_unique<NetworkMonitor>()),
+      oleReady_(SUCCEEDED(OleInitialize(nullptr)))
 {
     g_widgets = this;
     SetWindowLongPtrW(host_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
@@ -58,7 +59,6 @@ DesktopWidgets::DesktopWidgets(HINSTANCE instance)
     world_.lunar = &lunar_;
     world_.weather = weather_->Latest(); // the last one, until the first fetch
     world_.network = network_.get();
-    oleReady_ = SUCCEEDED(OleInitialize(nullptr));
 }
 
 void DesktopWidgets::SetMaterial(WidgetMaterial material)
@@ -735,67 +735,7 @@ void DesktopWidgets::Paint(Widget& w, Canvas& c)
     const auto bounds = D2D1::RectF(0, 0, width, height);
 
     if (IsEdgeDrawer(w)) {
-        if (!w.drawerHostMode || w.lastDrawerOpacity <= 0.01f) {
-            w.hits.clear();
-            return;
-        }
-        const D2D1_RECT_F vis =
-            (w.lastVisibleDip.right > w.lastVisibleDip.left && w.lastVisibleDip.bottom > w.lastVisibleDip.top) ? w.lastVisibleDip : bounds;
-        const float visW = vis.right - vis.left, visH = vis.bottom - vis.top;
-        const float radius = std::min(w.lastCornerRadius, std::min(visW, visH) * 0.5f);
-        c.Clip(vis);
-        c.BeginGroup(std::clamp(w.lastDrawerOpacity, 0.f, 1.f), 1.f, 0.f, 0.f, vis.left, vis.top);
-        if (c.panel && material_ != WidgetMaterial::Color)
-            c.Fill(D2D1::RectF(0, 0, visW, visH), 0, c.theme.panel);
-        GetLocalTime(&world_.now);
-        if (IsVerticalEdgeDrawer(w.content.collapseMode)) {
-            const float faceAlpha = std::clamp((visW - 56.f) / 64.f, 0.f, 1.f);
-            const float fullW = WidgetWidth(w.size);
-            const float slideDx = (w.content.collapseMode == BoxCollapseMode::EdgeLeft) ? (visW - fullW) : 0.f;
-            if (faceAlpha > 0.01f) {
-                c.BeginGroup(faceAlpha, 1.f, 0.f, 0.f, slideDx, 0.f);
-                PaintFileBoxSized(c, w.size, material_, w.content, world_, fullW, visH, w.hits);
-                c.EndGroup();
-                if (faceAlpha < 0.8f) {
-                    w.hits.clear();
-                } else if (slideDx != 0.f) {
-                    for (WidgetHit& h : w.hits) {
-                        h.rect.left += slideDx;
-                        h.rect.right += slideDx;
-                    }
-                }
-            } else {
-                w.hits.clear();
-                if (material_ == WidgetMaterial::Color)
-                    c.Fill(D2D1::RectF(0, 0, visW, visH), 0, D2D1::ColorF(0xFFFFFF, 1.f));
-                else if (material_ == WidgetMaterial::Dusk)
-                    c.Fill(D2D1::RectF(0, 0, visW, visH), 0, D2D1::ColorF(0x000000, 0.22f));
-            }
-            if (faceAlpha < 0.99f) {
-                const float barW = 4.f;
-                const float barH = std::min(44.f, std::max(16.f, visH * 0.28f));
-                const float bx = (visW - barW) * 0.5f;
-                const float by = (visH - barH) * 0.5f;
-                const D2D1_COLOR_F pillColor = material_ == WidgetMaterial::Color ? D2D1::ColorF(0x1D1D1F, (1.f - faceAlpha) * 0.42f)
-                                                                                 : WidgetAlpha(c.theme.subtext, (1.f - faceAlpha) * 0.42f);
-                c.Fill(D2D1::RectF(bx, by, bx + barW, by + barH), 2.f, pillColor);
-            }
-        } else {
-            PaintFileBoxSized(c, w.size, material_, w.content, world_, visW, visH, w.hits);
-        }
-        c.EndGroup();
-        for (WidgetHit& h : w.hits) {
-            h.rect.left += vis.left;
-            h.rect.right += vis.left;
-            h.rect.top += vis.top;
-            h.rect.bottom += vis.top;
-        }
-        c.Unclip();
-        c.MaskRounded(vis, radius);
-        if (material_ == WidgetMaterial::Color && w.lastDrawerOpacity > 0.15f)
-            PaintShadow(c, vis, radius);
-        if (w.content.editing)
-            PlaceImeWindow(w);
+        PaintEdgeDrawer(w, c, bounds);
         return;
     }
 

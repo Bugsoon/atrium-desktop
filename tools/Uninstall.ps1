@@ -216,6 +216,12 @@ function Test-IsReparsePoint([IO.FileSystemInfo]$Item) {
     return ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
 }
 
+function Test-IsBoxMetadataFile([IO.FileSystemInfo]$Item) {
+    if ($Item.PSIsContainer) { return $false }
+    return $Item.Name -ieq 'desktop.ini' -or $Item.Name -ieq 'thumbs.db' -or
+        $Item.Name.StartsWith('.atrium-tmp-', [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Get-ManagedUserFileCount([string]$RootDir) {
     if ([string]::IsNullOrWhiteSpace($RootDir) -or !(Test-Path -LiteralPath $RootDir -PathType Container)) { return 0 }
     $rootItem = Get-Item -LiteralPath $RootDir -Force -ErrorAction SilentlyContinue
@@ -232,8 +238,7 @@ function Get-ManagedUserFileCount([string]$RootDir) {
                 } else {
                     $queue.Enqueue($item.FullName)
                 }
-            } else {
-                if ($item.Name -ieq 'desktop.ini' -or $item.Name -ieq 'thumbs.db' -or $item.Name.StartsWith('.atrium-tmp-', [StringComparison]::OrdinalIgnoreCase)) { continue }
+            } elseif (!(Test-IsBoxMetadataFile $item)) {
                 $count++
             }
         }
@@ -268,14 +273,14 @@ function Restore-AtriumBoxesToDesktop([string]$BoxesRoot) {
     foreach ($entry in @(Get-ChildItem -LiteralPath $BoxesRoot -Force)) {
         if ($entry.PSIsContainer -and !(Test-IsReparsePoint $entry)) {
             foreach ($child in @(Get-ChildItem -LiteralPath $entry.FullName -Force)) {
-                if (!$child.PSIsContainer -and ($child.Name -ieq 'desktop.ini' -or $child.Name -ieq 'thumbs.db' -or $child.Name.StartsWith('.atrium-tmp-', [StringComparison]::OrdinalIgnoreCase))) { continue }
+                if (Test-IsBoxMetadataFile $child) { continue }
                 $dest = Get-UniqueDesktopTarget $desktop $child.Name
                 if ([string]::IsNullOrWhiteSpace($dest)) { continue }
                 try { Move-Item -LiteralPath $child.FullName -Destination $dest -ErrorAction Stop } catch { }
             }
             Remove-EmptyBoxDirSafe $entry.FullName
         } else {
-            if (!$entry.PSIsContainer -and ($entry.Name -ieq 'desktop.ini' -or $entry.Name -ieq 'thumbs.db' -or $entry.Name.StartsWith('.atrium-tmp-', [StringComparison]::OrdinalIgnoreCase))) { continue }
+            if (Test-IsBoxMetadataFile $entry) { continue }
             $dest = Get-UniqueDesktopTarget $desktop $entry.Name
             if ([string]::IsNullOrWhiteSpace($dest)) { continue }
             try { Move-Item -LiteralPath $entry.FullName -Destination $dest -ErrorAction Stop } catch { }

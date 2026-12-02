@@ -93,8 +93,7 @@ void FileBoxWatch::Run()
         overlapped_ = {};
         overlapped_.hEvent = ioEvent_;
         DWORD bytes = 0;
-        const BOOL ok =
-            ReadDirectoryChangesW(dirHandle_, buffer_.data(), DWORD(buffer_.size() * sizeof(DWORD)), FALSE, kFilter, &bytes, &overlapped_, nullptr);
+        const BOOL ok = ReadDirectoryChangesW(dirHandle_, buffer_.data(), DWORD(buffer_.size() * sizeof(DWORD)), FALSE, kFilter, &bytes, &overlapped_, nullptr);
         if (!ok && GetLastError() != ERROR_IO_PENDING) {
             markReady();
             break;
@@ -102,8 +101,7 @@ void FileBoxWatch::Run()
         markReady();
 
         const HANDLE handles[2] = {stopEvent_, ioEvent_};
-        bool ioDone = false;
-        while (!ioDone) {
+        for (;;) {
             const DWORD w = WaitForMultipleObjects(2, handles, FALSE, 250);
             if (w == WAIT_OBJECT_0) {
                 CancelIoEx(dirHandle_, &overlapped_);
@@ -111,10 +109,8 @@ void FileBoxWatch::Run()
                 GetOverlappedResult(dirHandle_, &overlapped_, &dummy, TRUE);
                 return;
             }
-            if (w == WAIT_OBJECT_0 + 1) {
-                ioDone = true;
+            if (w == WAIT_OBJECT_0 + 1)
                 break;
-            }
             if (w != WAIT_TIMEOUT) {
                 CancelIoEx(dirHandle_, &overlapped_);
                 DWORD dummy = 0;

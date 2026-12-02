@@ -167,8 +167,191 @@ inline std::vector<float> ComputeAlignedSlotLengths(const std::vector<float>& pr
         else
             uniformLen = 32.f;
     }
-    std::fill(out.begin(), out.end(), uniformLen);
+    std::ranges::fill(out, uniformLen);
     return out;
+}
+
+inline float SmoothStep(float x)
+{
+    x = std::clamp(x, 0.f, 1.f);
+    return x * x * (3.f - 2.f * x);
+}
+
+struct EdgeWorkMetrics {
+    float workL = 0.f;
+    float workT = 0.f;
+    float workR = 0.f;
+    float workB = 0.f;
+    float workW = 100.f;
+    float workH = 100.f;
+    float scale = 1.f;
+    bool autoAlign = true;
+};
+
+struct EdgeDrawerGeometry {
+    D2D1_RECT_F triggerWorld{};
+    D2D1_RECT_F openHostWorld{};
+    D2D1_RECT_F panelInHost{};
+    D2D1_RECT_F capsuleInHost{};
+};
+
+inline EdgeDrawerGeometry ComputeEdgeDrawerGeometry(BoxCollapseMode edge, const EdgeWorkMetrics& wm, float segStart, float segEnd, bool splitLeft,
+                                                    bool splitRight, float hostW, float hostH, float panelW, float panelH, float slotLen, float tabAlongStart)
+{
+    EdgeDrawerGeometry g;
+    const float tabCenterAlong = tabAlongStart + slotLen * 0.5f;
+    if (edge == BoxCollapseMode::EdgeTop || edge == BoxCollapseMode::EdgeBottom) {
+        float hostMin = wm.workL + kBoxEdgeMarginDip;
+        float hostMax = std::max(hostMin, wm.workR - kBoxEdgeMarginDip - hostW);
+        if (splitLeft && hostW <= (segEnd - hostMin))
+            hostMax = std::max(hostMin, segEnd - hostW);
+        else if (splitRight && hostW <= (hostMax + hostW - segStart))
+            hostMin = std::min(hostMax, segStart);
+        const float hostL = std::clamp(tabCenterAlong - hostW * 0.5f, hostMin, hostMax);
+        const float trigL = std::clamp(tabAlongStart, hostL, std::max(hostL, hostL + hostW - slotLen));
+        const float panelL = (hostW - panelW) * 0.5f;
+        const float capL = trigL - hostL;
+        g.panelInHost = D2D1_RECT_F{panelL, 0.f, panelL + panelW, panelH};
+        if (edge == BoxCollapseMode::EdgeTop) {
+            const float hostT = wm.workT + kBoxDrawerEdgeOffsetDip;
+            g.openHostWorld = D2D1_RECT_F{hostL, hostT, hostL + hostW, hostT + hostH};
+            g.triggerWorld = D2D1_RECT_F{trigL, wm.workT, trigL + slotLen, wm.workT + kBoxEdgeTriggerDip};
+            g.capsuleInHost = D2D1_RECT_F{capL, 0.f, capL + slotLen, kBoxCapsuleThickness};
+        } else {
+            const float hostB = wm.workB - kBoxDrawerEdgeOffsetDip;
+            g.openHostWorld = D2D1_RECT_F{hostL, hostB - hostH, hostL + hostW, hostB};
+            g.triggerWorld = D2D1_RECT_F{trigL, wm.workB - kBoxEdgeTriggerDip, trigL + slotLen, wm.workB};
+            g.capsuleInHost = D2D1_RECT_F{capL, hostH - kBoxCapsuleThickness, capL + slotLen, hostH};
+        }
+        return g;
+    }
+
+    const float hostMin = wm.workT + kBoxEdgeMarginDip;
+    const float hostMax = std::max(hostMin, wm.workB - kBoxEdgeMarginDip - hostH);
+    const float hostT = std::clamp(tabCenterAlong - hostH * 0.5f, hostMin, hostMax);
+    const float trigT = std::clamp(tabAlongStart, hostT, std::max(hostT, hostT + hostH - slotLen));
+    const float panelT = (hostH - panelH) * 0.5f;
+    const float capT = trigT - hostT;
+    if (edge == BoxCollapseMode::EdgeLeft) {
+        const float hostL = wm.workL + kBoxDrawerEdgeOffsetDip;
+        g.openHostWorld = D2D1_RECT_F{hostL, hostT, hostL + hostW, hostT + hostH};
+        g.triggerWorld = D2D1_RECT_F{wm.workL, trigT, wm.workL + kBoxEdgeTriggerDip, trigT + slotLen};
+        g.panelInHost = D2D1_RECT_F{0.f, panelT, panelW, panelT + panelH};
+        g.capsuleInHost = D2D1_RECT_F{0.f, capT, kBoxCapsuleThickness, capT + slotLen};
+    } else {
+        const float hostR = wm.workR - kBoxDrawerEdgeOffsetDip;
+        const float hostL = hostR - hostW;
+        g.openHostWorld = D2D1_RECT_F{hostL, hostT, hostR, hostT + hostH};
+        g.triggerWorld = D2D1_RECT_F{wm.workR - kBoxEdgeTriggerDip, trigT, wm.workR, trigT + slotLen};
+        g.panelInHost = D2D1_RECT_F{hostW - panelW, panelT, hostW, panelT + panelH};
+        g.capsuleInHost = D2D1_RECT_F{hostW - kBoxCapsuleThickness, capT, hostW, capT + slotLen};
+    }
+    return g;
+}
+
+inline EdgeDrawerLayout BuildSingleEdgeDrawerLayout(const EdgeDrawerSpec& s, BoxCollapseMode edge, const EdgeWorkMetrics& wm, float segStart, float segEnd,
+                                                    bool splitLeft, bool splitRight, float slotLen, float tabAlongStart)
+{
+    const bool horiz = IsHorizontalEdgeDrawer(edge);
+    const float t = std::clamp(s.expandT, 0.f, 1.f);
+    const float panelW = std::min(s.panelWidthDip, std::max(164.f, wm.workW - 2.f * kBoxEdgeMarginDip));
+    const float panelH = std::min(s.panelHeightDip, std::max(164.f, wm.workH - 2.f * kBoxEdgeMarginDip));
+    const float hostW = horiz ? std::max(panelW, slotLen) : panelW;
+    const float hostH = horiz ? panelH : std::max(panelH, slotLen);
+    const EdgeDrawerGeometry g =
+        ComputeEdgeDrawerGeometry(edge, wm, segStart, segEnd, splitLeft, splitRight, hostW, hostH, panelW, panelH, slotLen, tabAlongStart);
+
+    D2D1_RECT_F visibleInHost{};
+    float opacity = 1.f;
+    float slideDip = 0.f;
+    float cornerRadius = kBoxCapsuleThickness * 0.5f;
+    if (t >= kBoxEdgeCapsulePhase) {
+        const float u = SmoothStep((t - kBoxEdgeCapsulePhase) / (1.f - kBoxEdgeCapsulePhase));
+        visibleInHost = LerpRectF(g.capsuleInHost, g.panelInHost, u);
+        cornerRadius = LerpF(kBoxCapsuleThickness * 0.5f, kBoxRadiusDip, u);
+    } else {
+        const float v = SmoothStep(t / kBoxEdgeCapsulePhase);
+        visibleInHost = g.capsuleInHost;
+        opacity = v;
+        slideDip = (1.f - v) * kBoxCapsuleSlideDip;
+    }
+
+    D2D1_RECT_F hostWorld = g.openHostWorld;
+    if (edge == BoxCollapseMode::EdgeTop) {
+        hostWorld.top -= slideDip;
+        hostWorld.bottom -= slideDip;
+    } else if (edge == BoxCollapseMode::EdgeBottom) {
+        hostWorld.top += slideDip;
+        hostWorld.bottom += slideDip;
+    } else if (edge == BoxCollapseMode::EdgeLeft) {
+        hostWorld.left -= slideDip;
+        hostWorld.right -= slideDip;
+    } else {
+        hostWorld.left += slideDip;
+        hostWorld.right += slideDip;
+    }
+
+    const float visW = visibleInHost.right - visibleInHost.left;
+    const float visH = visibleInHost.bottom - visibleInHost.top;
+    const float tabCenterAlong = tabAlongStart + slotLen * 0.5f;
+
+    EdgeDrawerLayout out;
+    out.id = s.id;
+    out.edge = edge;
+    out.tabRectPx = DipRectToPx(g.triggerWorld.left, g.triggerWorld.top, g.triggerWorld.right, g.triggerWorld.bottom, wm.scale);
+    out.openHostRectPx = DipRectToPx(g.openHostWorld.left, g.openHostWorld.top, g.openHostWorld.right, g.openHostWorld.bottom, wm.scale);
+    out.hostRectPx = DipRectToPx(hostWorld.left, hostWorld.top, hostWorld.right, hostWorld.bottom, wm.scale);
+    out.tabInHost = g.capsuleInHost;
+    out.visibleInHost = visibleInHost;
+    out.cornerRadiusDip = std::min(cornerRadius, std::min(visW, visH) * 0.5f);
+    out.opacity = opacity;
+    const float axisOrigin = (horiz ? wm.workL : wm.workT) + kBoxEdgeMarginDip;
+    const float axisSpan = std::max(1.f, (horiz ? (wm.workR - wm.workL) : (wm.workB - wm.workT)) - 2.f * kBoxEdgeMarginDip);
+    out.assignedCenterRatio = std::clamp((tabCenterAlong - axisOrigin) / axisSpan, 0.f, 1.f);
+    return out;
+}
+
+inline void LayoutEdgeDrawerSegment(const std::vector<const EdgeDrawerSpec*>& segGroup, BoxCollapseMode edge, const EdgeWorkMetrics& wm, float segStart,
+                                    float segEnd, bool splitLeft, bool splitRight, bool mapHalfRatio, std::vector<EdgeDrawerLayout>& results)
+{
+    if (segGroup.empty())
+        return;
+    const bool horiz = IsHorizontalEdgeDrawer(edge);
+    const float availSpan = std::max(60.f, segEnd - segStart);
+    std::vector<float> prefLens;
+    prefLens.reserve(segGroup.size());
+    for (const auto* s : segGroup) {
+        const float rawPref = horiz ? s->panelWidthDip : s->panelHeightDip;
+        prefLens.push_back(std::clamp(rawPref, 64.f, availSpan));
+    }
+
+    const std::vector<float> slotLens =
+        wm.autoAlign ? ComputeAlignedSlotLengths(prefLens, horiz ? kBoxTabShrinkFloor : kBoxTabSideShrinkFloor, availSpan, kBoxTabGapDip) : prefLens;
+
+    float cursorAlong = segStart;
+    if (wm.autoAlign) {
+        float totalLen = float(segGroup.size() - 1) * kBoxTabGapDip;
+        for (float l : slotLens)
+            totalLen += l;
+        cursorAlong = segStart + std::max(0.f, (availSpan - totalLen) * 0.5f);
+    }
+
+    for (size_t i = 0; i < segGroup.size(); ++i) {
+        const EdgeDrawerSpec& s = *segGroup[i];
+        const float slotLen = slotLens[i];
+        float tabAlongStart = 0.f;
+        if (wm.autoAlign) {
+            tabAlongStart = cursorAlong;
+            cursorAlong += slotLen + kBoxTabGapDip;
+        } else {
+            float localRatio = std::clamp(s.edgePosRatio, 0.f, 1.f);
+            if (mapHalfRatio)
+                localRatio = splitLeft ? std::clamp(localRatio * 2.f, 0.f, 1.f) : std::clamp((localRatio - 0.5f) * 2.f, 0.f, 1.f);
+            const float usable = std::max(1.f, availSpan - slotLen);
+            tabAlongStart = segStart + localRatio * usable;
+        }
+        results.push_back(BuildSingleEdgeDrawerLayout(s, edge, wm, segStart, segEnd, splitLeft, splitRight, slotLen, tabAlongStart));
+    }
 }
 
 } // namespace detail
@@ -220,10 +403,7 @@ inline BottomFreeSpans ComputeBottomFreeSpans(RECT workPx, float scale, const Bo
     return out;
 }
 
-inline bool CanDockAtBottomEdge(RECT workPx, float scale, const BottomDockAvoidance& dock)
-{
-    return ComputeBottomFreeSpans(workPx, scale, dock).allowed;
-}
+inline bool CanDockAtBottomEdge(RECT workPx, float scale, const BottomDockAvoidance& dock) { return ComputeBottomFreeSpans(workPx, scale, dock).allowed; }
 
 inline std::vector<EdgeDrawerLayout> ResolveEdgeDrawersLayout(const std::vector<EdgeDrawerSpec>& specs, RECT workPx, float scale, bool autoAlign,
                                                               const BottomDockAvoidance& dock = {})
@@ -232,18 +412,16 @@ inline std::vector<EdgeDrawerLayout> ResolveEdgeDrawersLayout(const std::vector<
     if (specs.empty() || scale <= 0.f)
         return results;
 
-    const float workL = float(workPx.left) / scale;
-    const float workT = float(workPx.top) / scale;
-    const float workR = float(workPx.right) / scale;
-    const float workB = float(workPx.bottom) / scale;
-    const float workW = std::max(100.f, workR - workL);
-    const float workH = std::max(100.f, workB - workT);
+    detail::EdgeWorkMetrics wm;
+    wm.workL = float(workPx.left) / scale;
+    wm.workT = float(workPx.top) / scale;
+    wm.workR = float(workPx.right) / scale;
+    wm.workB = float(workPx.bottom) / scale;
+    wm.workW = std::max(100.f, wm.workR - wm.workL);
+    wm.workH = std::max(100.f, wm.workB - wm.workT);
+    wm.scale = scale;
+    wm.autoAlign = autoAlign;
     const BottomFreeSpans bottomSpans = ComputeBottomFreeSpans(workPx, scale, dock);
-
-    auto smooth = [](float x) {
-        x = std::clamp(x, 0.f, 1.f);
-        return x * x * (3.f - 2.f * x);
-    };
 
     for (BoxCollapseMode edge : {BoxCollapseMode::EdgeTop, BoxCollapseMode::EdgeBottom, BoxCollapseMode::EdgeLeft, BoxCollapseMode::EdgeRight}) {
         std::vector<const EdgeDrawerSpec*> group;
@@ -254,166 +432,13 @@ inline std::vector<EdgeDrawerLayout> ResolveEdgeDrawersLayout(const std::vector<
         if (group.empty())
             continue;
 
-        std::sort(group.begin(), group.end(), [](const EdgeDrawerSpec* a, const EdgeDrawerSpec* b) {
+        std::ranges::sort(group, [](const EdgeDrawerSpec* a, const EdgeDrawerSpec* b) {
             if (a->edgeOrder != b->edgeOrder)
                 return a->edgeOrder < b->edgeOrder;
             return a->id < b->id;
         });
 
         const bool horiz = IsHorizontalEdgeDrawer(edge);
-        auto layoutSegment = [&](const std::vector<const EdgeDrawerSpec*>& segGroup, float segStart, float segEnd, bool splitLeft, bool splitRight,
-                                 bool mapHalfRatio) {
-            if (segGroup.empty())
-                return;
-            const float availSpan = std::max(60.f, segEnd - segStart);
-            std::vector<float> prefLens;
-            prefLens.reserve(segGroup.size());
-            for (const auto* s : segGroup) {
-                const float rawPref = horiz ? s->panelWidthDip : s->panelHeightDip;
-                prefLens.push_back(std::clamp(rawPref, 64.f, availSpan));
-            }
-
-            std::vector<float> slotLens = autoAlign
-                                              ? detail::ComputeAlignedSlotLengths(prefLens, horiz ? kBoxTabShrinkFloor : kBoxTabSideShrinkFloor,
-                                                                                  availSpan, kBoxTabGapDip)
-                                              : prefLens;
-
-            float cursorAlong = segStart;
-            if (autoAlign) {
-                float totalLen = float(segGroup.size() - 1) * kBoxTabGapDip;
-                for (float l : slotLens)
-                    totalLen += l;
-                cursorAlong = segStart + std::max(0.f, (availSpan - totalLen) * 0.5f);
-            }
-
-            for (size_t i = 0; i < segGroup.size(); ++i) {
-                const EdgeDrawerSpec& s = *segGroup[i];
-                const float slotLen = slotLens[i];
-                const float t = std::clamp(s.expandT, 0.f, 1.f);
-                const float panelW = std::min(s.panelWidthDip, std::max(164.f, workW - 2.f * kBoxEdgeMarginDip));
-                const float panelH = std::min(s.panelHeightDip, std::max(164.f, workH - 2.f * kBoxEdgeMarginDip));
-                const float hostW = horiz ? std::max(panelW, slotLen) : panelW;
-                const float hostH = horiz ? panelH : std::max(panelH, slotLen);
-
-                float tabAlongStart = 0.f;
-                if (autoAlign) {
-                    tabAlongStart = cursorAlong;
-                    cursorAlong += slotLen + kBoxTabGapDip;
-                } else {
-                    float localRatio = std::clamp(s.edgePosRatio, 0.f, 1.f);
-                    if (mapHalfRatio)
-                        localRatio = splitLeft ? std::clamp(localRatio * 2.f, 0.f, 1.f) : std::clamp((localRatio - 0.5f) * 2.f, 0.f, 1.f);
-                    const float usable = std::max(1.f, availSpan - slotLen);
-                    tabAlongStart = segStart + localRatio * usable;
-                }
-                const float tabCenterAlong = tabAlongStart + slotLen * 0.5f;
-
-                D2D1_RECT_F triggerWorld{};
-                D2D1_RECT_F openHostWorld{};
-                D2D1_RECT_F panelInHost{};
-                D2D1_RECT_F capsuleInHost{};
-                if (edge == BoxCollapseMode::EdgeTop || edge == BoxCollapseMode::EdgeBottom) {
-                    float hostMin = workL + kBoxEdgeMarginDip;
-                    float hostMax = std::max(hostMin, workR - kBoxEdgeMarginDip - hostW);
-                    if (splitLeft && hostW <= (segEnd - hostMin))
-                        hostMax = std::max(hostMin, segEnd - hostW);
-                    else if (splitRight && hostW <= (hostMax + hostW - segStart))
-                        hostMin = std::min(hostMax, segStart);
-                    const float hostL = std::clamp(tabCenterAlong - hostW * 0.5f, hostMin, hostMax);
-                    const float trigL = std::clamp(tabAlongStart, hostL, std::max(hostL, hostL + hostW - slotLen));
-                    const float panelL = (hostW - panelW) * 0.5f;
-                    const float capL = trigL - hostL;
-                    panelInHost = D2D1_RECT_F{panelL, 0.f, panelL + panelW, panelH};
-                    if (edge == BoxCollapseMode::EdgeTop) {
-                        const float hostT = workT + kBoxDrawerEdgeOffsetDip;
-                        openHostWorld = D2D1_RECT_F{hostL, hostT, hostL + hostW, hostT + hostH};
-                        triggerWorld = D2D1_RECT_F{trigL, workT, trigL + slotLen, workT + kBoxEdgeTriggerDip};
-                        capsuleInHost = D2D1_RECT_F{capL, 0.f, capL + slotLen, kBoxCapsuleThickness};
-                    } else {
-                        const float hostB = workB - kBoxDrawerEdgeOffsetDip;
-                        openHostWorld = D2D1_RECT_F{hostL, hostB - hostH, hostL + hostW, hostB};
-                        triggerWorld = D2D1_RECT_F{trigL, workB - kBoxEdgeTriggerDip, trigL + slotLen, workB};
-                        capsuleInHost = D2D1_RECT_F{capL, hostH - kBoxCapsuleThickness, capL + slotLen, hostH};
-                    }
-                } else if (edge == BoxCollapseMode::EdgeLeft) {
-                    const float hostMin = workT + kBoxEdgeMarginDip;
-                    const float hostMax = std::max(hostMin, workB - kBoxEdgeMarginDip - hostH);
-                    const float hostT = std::clamp(tabCenterAlong - hostH * 0.5f, hostMin, hostMax);
-                    const float hostL = workL + kBoxDrawerEdgeOffsetDip;
-                    openHostWorld = D2D1_RECT_F{hostL, hostT, hostL + hostW, hostT + hostH};
-                    const float trigT = std::clamp(tabAlongStart, hostT, std::max(hostT, hostT + hostH - slotLen));
-                    triggerWorld = D2D1_RECT_F{workL, trigT, workL + kBoxEdgeTriggerDip, trigT + slotLen};
-                    const float panelT = (hostH - panelH) * 0.5f;
-                    panelInHost = D2D1_RECT_F{0.f, panelT, panelW, panelT + panelH};
-                    const float capT = trigT - hostT;
-                    capsuleInHost = D2D1_RECT_F{0.f, capT, kBoxCapsuleThickness, capT + slotLen};
-                } else {
-                    const float hostMin = workT + kBoxEdgeMarginDip;
-                    const float hostMax = std::max(hostMin, workB - kBoxEdgeMarginDip - hostH);
-                    const float hostT = std::clamp(tabCenterAlong - hostH * 0.5f, hostMin, hostMax);
-                    const float hostR = workR - kBoxDrawerEdgeOffsetDip;
-                    const float hostL = hostR - hostW;
-                    openHostWorld = D2D1_RECT_F{hostL, hostT, hostR, hostT + hostH};
-                    const float trigT = std::clamp(tabAlongStart, hostT, std::max(hostT, hostT + hostH - slotLen));
-                    triggerWorld = D2D1_RECT_F{workR - kBoxEdgeTriggerDip, trigT, workR, trigT + slotLen};
-                    const float panelT = (hostH - panelH) * 0.5f;
-                    panelInHost = D2D1_RECT_F{hostW - panelW, panelT, hostW, panelT + panelH};
-                    const float capT = trigT - hostT;
-                    capsuleInHost = D2D1_RECT_F{hostW - kBoxCapsuleThickness, capT, hostW, capT + slotLen};
-                }
-
-                D2D1_RECT_F visibleInHost{};
-                float opacity = 1.f;
-                float slideDip = 0.f;
-                float cornerRadius = kBoxCapsuleThickness * 0.5f;
-                if (t >= kBoxEdgeCapsulePhase) {
-                    const float u = smooth((t - kBoxEdgeCapsulePhase) / (1.f - kBoxEdgeCapsulePhase));
-                    visibleInHost = detail::LerpRectF(capsuleInHost, panelInHost, u);
-                    cornerRadius = detail::LerpF(kBoxCapsuleThickness * 0.5f, kBoxRadiusDip, u);
-                } else {
-                    const float v = smooth(t / kBoxEdgeCapsulePhase);
-                    visibleInHost = capsuleInHost;
-                    opacity = v;
-                    slideDip = (1.f - v) * kBoxCapsuleSlideDip;
-                }
-                const float visW = visibleInHost.right - visibleInHost.left;
-                const float visH = visibleInHost.bottom - visibleInHost.top;
-
-                D2D1_RECT_F hostWorld = openHostWorld;
-                if (edge == BoxCollapseMode::EdgeTop) {
-                    hostWorld.top -= slideDip;
-                    hostWorld.bottom -= slideDip;
-                } else if (edge == BoxCollapseMode::EdgeBottom) {
-                    hostWorld.top += slideDip;
-                    hostWorld.bottom += slideDip;
-                } else if (edge == BoxCollapseMode::EdgeLeft) {
-                    hostWorld.left -= slideDip;
-                    hostWorld.right -= slideDip;
-                } else {
-                    hostWorld.left += slideDip;
-                    hostWorld.right += slideDip;
-                }
-
-                EdgeDrawerLayout out;
-                out.id = s.id;
-                out.edge = edge;
-                out.tabRectPx = detail::DipRectToPx(triggerWorld.left, triggerWorld.top, triggerWorld.right, triggerWorld.bottom, scale);
-                out.openHostRectPx = detail::DipRectToPx(openHostWorld.left, openHostWorld.top, openHostWorld.right, openHostWorld.bottom, scale);
-                out.hostRectPx = detail::DipRectToPx(hostWorld.left, hostWorld.top, hostWorld.right, hostWorld.bottom, scale);
-                out.tabInHost = capsuleInHost;
-                out.visibleInHost = visibleInHost;
-                out.cornerRadiusDip = std::min(cornerRadius, std::min(visW, visH) * 0.5f);
-                out.opacity = opacity;
-                const float globalSpan = std::max(1.f, workR - workL - 2.f * kBoxEdgeMarginDip);
-                out.assignedCenterRatio = std::clamp((tabCenterAlong - (workL + kBoxEdgeMarginDip)) / globalSpan, 0.f, 1.f);
-                if (!horiz) {
-                    const float vSpan = std::max(1.f, workB - workT - 2.f * kBoxEdgeMarginDip);
-                    out.assignedCenterRatio = std::clamp((tabCenterAlong - (workT + kBoxEdgeMarginDip)) / vSpan, 0.f, 1.f);
-                }
-                results.push_back(out);
-            }
-        };
-
         if (edge == BoxCollapseMode::EdgeBottom && bottomSpans.split) {
             const float leftLen = std::max(0.f, bottomSpans.leftEnd - bottomSpans.leftStart);
             const float rightLen = std::max(0.f, bottomSpans.rightEnd - bottomSpans.rightStart);
@@ -427,12 +452,12 @@ inline std::vector<EdgeDrawerLayout> ResolveEdgeDrawersLayout(const std::vector<
                 else
                     rightGroup.push_back(s);
             }
-            layoutSegment(leftGroup, bottomSpans.leftStart, bottomSpans.leftEnd, true, false, useLeft && useRight);
-            layoutSegment(rightGroup, bottomSpans.rightStart, bottomSpans.rightEnd, false, true, useLeft && useRight);
+            detail::LayoutEdgeDrawerSegment(leftGroup, edge, wm, bottomSpans.leftStart, bottomSpans.leftEnd, true, false, useLeft && useRight, results);
+            detail::LayoutEdgeDrawerSegment(rightGroup, edge, wm, bottomSpans.rightStart, bottomSpans.rightEnd, false, true, useLeft && useRight, results);
         } else {
-            const float segStart = (horiz ? workL : workT) + kBoxEdgeMarginDip;
-            const float segEnd = (horiz ? workR : workB) - kBoxEdgeMarginDip;
-            layoutSegment(group, segStart, segEnd, false, false, false);
+            const float segStart = (horiz ? wm.workL : wm.workT) + kBoxEdgeMarginDip;
+            const float segEnd = (horiz ? wm.workR : wm.workB) - kBoxEdgeMarginDip;
+            detail::LayoutEdgeDrawerSegment(group, edge, wm, segStart, segEnd, false, false, false, results);
         }
     }
 
@@ -494,7 +519,7 @@ inline BlockedEdges DetectInteriorMonitorEdges(RECT monitorPx, const std::vector
 inline std::optional<BoxCollapseMode> DetectEdgeSnap(POINT cursorPx, RECT draggedPx, RECT workPx, float scale, BarEdge barEdge, bool hasBar,
                                                      const BottomDockAvoidance& dock = {}, const BlockedEdges& blocked = {})
 {
-    const long thresh = long(std::lround(kBoxSnapThresholdDip * scale));
+    const long thresh = std::lround(kBoxSnapThresholdDip * scale);
     const bool skipLeft = blocked.left || (hasBar && barEdge == BarEdge::Left);
     const bool skipRight = blocked.right || (hasBar && barEdge == BarEdge::Right);
     const bool skipTop = blocked.top || (hasBar && barEdge == BarEdge::Top);
@@ -517,7 +542,7 @@ inline std::optional<BoxCollapseMode> DetectEdgeSnap(POINT cursorPx, RECT dragge
                 if (onLeftSpan || onRightSpan)
                     return BoxCollapseMode::EdgeBottom;
             }
-        } else if (!(hasBar && barEdge == BarEdge::Bottom)) {
+        } else if (!hasBar || barEdge != BarEdge::Bottom) {
             return BoxCollapseMode::EdgeBottom;
         }
     }
@@ -536,16 +561,16 @@ inline AdjacentEdges DetectAdjacentEdges(int visualCol, int row, int widgetCols,
                                          bool bottomAllowed = true, const BlockedEdges& blocked = {})
 {
     AdjacentEdges e;
-    e.left = visualCol <= 0 && !blocked.left && !(hasBar && barEdge == BarEdge::Left);
-    e.right = (visualCol + widgetCols >= gridCols) && !blocked.right && !(hasBar && barEdge == BarEdge::Right);
-    e.top = row <= 0 && !blocked.top && !(hasBar && barEdge == BarEdge::Top);
+    e.left = visualCol <= 0 && !blocked.left && (!hasBar || barEdge != BarEdge::Left);
+    e.right = (visualCol + widgetCols >= gridCols) && !blocked.right && (!hasBar || barEdge != BarEdge::Right);
+    e.top = row <= 0 && !blocked.top && (!hasBar || barEdge != BarEdge::Top);
     e.bottom = (row + widgetRows >= gridRows) && !blocked.bottom && bottomAllowed;
     return e;
 }
 
 inline bool ShouldDetachFromEdge(BoxCollapseMode edge, POINT cursorPx, RECT workPx, float scale)
 {
-    const long thresh = long(std::lround(kBoxDetachThresholdDip * scale));
+    const long thresh = std::lround(kBoxDetachThresholdDip * scale);
     switch (edge) {
     case BoxCollapseMode::EdgeLeft: return cursorPx.x > workPx.left + thresh;
     case BoxCollapseMode::EdgeRight: return cursorPx.x < workPx.right - thresh;
@@ -593,8 +618,7 @@ inline FileBoxGridMetrics ComputeFileBoxGrid(float width, float height, size_t i
     m.titleRect = D2D1_RECT_F{14.f, 4.f, std::max(34.f, titleRight), headerH - 2.f};
 
     const float bottomPad = showDropPrompt ? kBoxFooterPromptH : kBoxPadBottom;
-    m.contentRect = D2D1_RECT_F{kBoxPadX, headerH + 2.f, std::max(kBoxPadX + 10.f, width - kBoxPadX),
-                                std::max(headerH + 10.f, height - bottomPad)};
+    m.contentRect = D2D1_RECT_F{kBoxPadX, headerH + 2.f, std::max(kBoxPadX + 10.f, width - kBoxPadX), std::max(headerH + 10.f, height - bottomPad)};
     const float gridW = m.contentRect.right - m.contentRect.left;
     const float gridH = m.contentRect.bottom - m.contentRect.top;
     m.columns = std::max(1, int(std::floor((gridW + kBoxTileGap) / (kBoxTileMinW + kBoxTileGap))));

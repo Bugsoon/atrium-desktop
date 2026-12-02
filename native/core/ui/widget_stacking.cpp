@@ -232,6 +232,50 @@ void ApplyNonTopmostOrder(const std::vector<HWND>& widgetHwnds, const WidgetStac
         PlaceNonTopmostWidget(hw, after, plan, swpErr);
 }
 
+bool HasUndecidedPointInRect(const std::vector<POINT>& points, const std::vector<bool>& decided, const RECT& rect)
+{
+    for (size_t i = 0; i < points.size(); ++i) {
+        if (!decided[i] && PtInRect(&rect, points[i]) != FALSE)
+            return true;
+    }
+    return false;
+}
+
+bool HasUndecidedPointInRgn(const std::vector<POINT>& points, const std::vector<bool>& decided, const RECT& raw, HRGN rgn, int rgnKind)
+{
+    for (size_t i = 0; i < points.size(); ++i) {
+        if (!decided[i] && PtInRect(&raw, points[i]) != FALSE && PointInWindowRegion(rgn, rgnKind, raw, points[i]))
+            return true;
+    }
+    return false;
+}
+
+StackWindow BuildExposeStackWindow(HWND h, const RECT& raw, DWORD ownPid, const std::vector<HWND>& widgetHwnds)
+{
+    StackWindow sw;
+    sw.hwnd = h;
+    sw.cls = WindowClassOf(h);
+    sw.visible = true;
+    if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &sw.rect, sizeof(sw.rect))) || IsRectEmpty(&sw.rect))
+        sw.rect = raw;
+
+    const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE), ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    wchar_t title[2] = {};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    sw.topmost = (ex & WS_EX_TOPMOST) != 0;
+    sw.toolwindow = (ex & WS_EX_TOOLWINDOW) != 0;
+    sw.appWindow = (ex & WS_EX_APPWINDOW) != 0;
+    sw.owned = GetWindow(h, GW_OWNER) != nullptr && !sw.appWindow;
+    sw.clickThrough = (ex & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED);
+    sw.hasCaption = (style & WS_CAPTION) != 0;
+    sw.hasTitle = InternalGetWindowText(h, title, 2) > 0;
+    sw.hasDefView = sw.cls == L"WorkerW" && FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr;
+    sw.ours = pid == ownPid;
+    sw.widget = std::ranges::find(widgetHwnds, h) != widgetHwnds.end();
+    return sw;
+}
+
 } // namespace
 
 WidgetStackPlan ComputeWidgetStackPlan(const std::vector<StackWindow>& windows, const RECT& monitorRect, HWND fgRoot, bool fgIsOurs, bool wasShowDesktop)
@@ -317,16 +361,7 @@ bool IsDesktopExposedAtPoints(const std::vector<POINT>& points, const RECT& moni
         if (!IsWindowVisible(h) || IsIconic(h))
             continue;
         RECT raw{};
-        if (!GetWindowRect(h, &raw))
-            continue;
-        bool anyInRaw = false;
-        for (size_t i = 0; i < points.size(); ++i) {
-            if (!decided[i] && PtInRect(&raw, points[i]) != FALSE) {
-                anyInRaw = true;
-                break;
-            }
-        }
-        if (!anyInRaw)
+        if (!GetWindowRect(h, &raw) || !HasUndecidedPointInRect(points, decided, raw))
             continue;
 
         BOOL cloaked = FALSE;
@@ -338,40 +373,10 @@ bool IsDesktopExposedAtPoints(const std::vector<POINT>& points, const RECT& moni
         if (rgnKind == NULLREGION)
             continue;
         const bool hasCustomRgn = rgnKind == SIMPLEREGION || rgnKind == COMPLEXREGION;
-        if (hasCustomRgn) {
-            bool anyInRgn = false;
-            for (size_t i = 0; i < points.size(); ++i) {
-                if (!decided[i] && PtInRect(&raw, points[i]) != FALSE && PointInWindowRegion(winRgn.h, rgnKind, raw, points[i])) {
-                    anyInRgn = true;
-                    break;
-                }
-            }
-            if (!anyInRgn)
-                continue;
-        }
+        if (hasCustomRgn && !HasUndecidedPointInRgn(points, decided, raw, winRgn.h, rgnKind))
+            continue;
 
-        StackWindow sw;
-        sw.hwnd = h;
-        sw.cls = WindowClassOf(h);
-        sw.visible = true;
-        if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &sw.rect, sizeof(sw.rect))) || IsRectEmpty(&sw.rect))
-            sw.rect = raw;
-
-        const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE), ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        wchar_t title[2] = {};
-        DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
-        sw.topmost = (ex & WS_EX_TOPMOST) != 0;
-        sw.toolwindow = (ex & WS_EX_TOOLWINDOW) != 0;
-        sw.appWindow = (ex & WS_EX_APPWINDOW) != 0;
-        sw.owned = GetWindow(h, GW_OWNER) != nullptr && !sw.appWindow;
-        sw.clickThrough = (ex & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED);
-        sw.hasCaption = (style & WS_CAPTION) != 0;
-        sw.hasTitle = InternalGetWindowText(h, title, 2) > 0;
-        sw.hasDefView = sw.cls == L"WorkerW" && FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr;
-        sw.ours = pid == ownPid;
-        sw.widget = std::ranges::find(widgetHwnds, h) != widgetHwnds.end();
-
+        const StackWindow sw = BuildExposeStackWindow(h, raw, ownPid, widgetHwnds);
         for (size_t i = 0; i < points.size(); ++i) {
             if (decided[i] || (hasCustomRgn && !PointInWindowRegion(winRgn.h, rgnKind, raw, points[i])))
                 continue;

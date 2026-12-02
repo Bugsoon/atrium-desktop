@@ -284,16 +284,13 @@ void SettingsServer::Serve(HANDLE pipe)
     }
 }
 
-std::string SettingsServer::Handle(const std::string& request)
-{
-    json::JsonObject o{nullptr};
-    if (!json::JsonObject::TryParse(Widen(request), o) || !o.HasKey(L"op"))
-        return Reply(L"error", L"malformed request");
-    std::wstring op(o.GetNamedString(L"op", L""));
+namespace {
 
+std::optional<std::string> TryHandleWidgetOp(HWND host, const std::wstring& op, const json::JsonObject& o)
+{
     if (op == L"add-widget") {
         // Not a settings change (no txn_: the UI thread may be waiting for it in Modify).
-        if (!host_)
+        if (!host)
             return Reply(L"error", L"no room for another widget");
         std::wstring kind(o.GetNamedString(L"kind", L"")), size(o.GetNamedString(L"size", L"small"));
         WidgetKind widgetKind;
@@ -301,17 +298,31 @@ std::string SettingsServer::Handle(const std::string& request)
         if (!DesktopWidgets::ParseNames(kind, size, widgetKind, widgetSize))
             return Reply(L"error", L"unknown widget kind");
         DWORD_PTR added = 0;
-        SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added);
+        SendMessageTimeoutW(host, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added);
         return added ? Reply(L"ok") : Reply(L"error", L"no room for another widget");
     }
     if (op == L"open-filebox-storage" || op == L"return-filebox-files") {
-        if (!host_)
+        if (!host)
             return Reply(L"error", L"core host unavailable");
         const WPARAM action = (op == L"open-filebox-storage") ? 1 : 2;
         DWORD_PTR handled = 0;
-        SendMessageTimeoutW(host_, WM_ATRIUM_FILEBOX_ACTION, action, 0, SMTO_ABORTIFHUNG, 3000, &handled);
+        SendMessageTimeoutW(host, WM_ATRIUM_FILEBOX_ACTION, action, 0, SMTO_ABORTIFHUNG, 3000, &handled);
         return handled ? Reply(L"ok") : Reply(L"error", L"widgets unavailable");
     }
+    return std::nullopt;
+}
+
+} // namespace
+
+std::string SettingsServer::Handle(const std::string& request)
+{
+    json::JsonObject o{nullptr};
+    if (!json::JsonObject::TryParse(Widen(request), o) || !o.HasKey(L"op"))
+        return Reply(L"error", L"malformed request");
+    std::wstring op(o.GetNamedString(L"op", L""));
+
+    if (auto widgetReply = TryHandleWidgetOp(host_, op, o); widgetReply.has_value())
+        return std::move(*widgetReply);
 
     std::lock_guard t(txn_);
     Settings saved, current;

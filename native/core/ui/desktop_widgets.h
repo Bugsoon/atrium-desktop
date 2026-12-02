@@ -125,6 +125,7 @@ private:
     void Menu(Widget& w);
     void Activate(Widget& w);
     void Paint(Widget& w, Canvas& c);
+    void PaintEdgeDrawer(Widget& w, Canvas& c, D2D1_RECT_F bounds);
     static void PaintShadow(Canvas& c, D2D1_RECT_F face, float radius = kWidgetRadius);
     // Notes and reminders: a click starts typing, keys edit, losing the focus ends it.
     void Click(Widget& w, POINT content);
@@ -171,6 +172,10 @@ private:
     void CollapseSiblingDrawers(const Widget& active);
     void TickBoxAnimations();
     void TickBoxHoverTimers();
+    void TickEdgeDrawerHover(Widget& w, ULONGLONG now, bool haveCursor, POINT cursor, const RECT& wa, const RECT& monitorRect, const BlockedEdges& blocked,
+                             const std::vector<HWND>& widgetHwnds, bool busy);
+    void TickRollupBoxHover(Widget& w, ULONGLONG now, bool haveCursor, POINT cursor, const RECT& monitorRect, const std::vector<HWND>& widgetHwnds, bool busy);
+    void ReorderEdgeDrawers(Widget& w, float ratio);
     void EnsureBoxHoverWatch();
     void FlushBoxWatchDirty();
     void UpdateDrawerGameVisibility();
@@ -184,6 +189,10 @@ private:
     bool HandleFileBoxFinishDrag(Widget& w);
     void ShowFileBoxMenu(Widget& w, POINT screenPt);
     void ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT screenPt);
+    void ShowSystemIconItemMenu(Widget& w, const BoxVisualItem& it, const std::vector<Widget*>& otherBoxes, POINT screenPt);
+    void ExecuteFileBoxItemCommand(Widget& target, int cmd, const std::wstring& fullPath, bool isDir, bool isShortcut, const std::vector<Widget*>& otherBoxes);
+    std::vector<MenuEntry> BuildFileBoxMenuEntries(const Widget& w) const;
+    void ExecuteFileBoxMenuCommand(Widget& wd, int cmd, POINT screenPt);
     void PickBoxFolder(Widget& w);
     void AddSystemIconsToBox(Widget& w, const std::vector<DesktopSystemIcon>& icons);
     void RemoveSystemIconFromBox(Widget& w, DesktopSystemIcon icon);
@@ -212,6 +221,7 @@ private:
     };
 
     void EnqueueFileJob(FileJob job, void* cancelLoadFor = nullptr);
+    void RunBoxActionJob(const FileJob& job);
     void StartBoxWatch(Widget& w);
     void QueueBoxSingleOp(Widget& w, FileJob::Op op, std::wstring path);
 

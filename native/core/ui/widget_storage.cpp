@@ -33,10 +33,10 @@ struct KindName {
     const wchar_t* name;
 };
 
-const KindName kKinds[] = {{WidgetKind::Clock, L"clock"},         {WidgetKind::Calendar, L"calendar"},   {WidgetKind::Battery, L"battery"},
-                           {WidgetKind::Digital, L"digital"},     {WidgetKind::System, L"system"},       {WidgetKind::Notes, L"notes"},
-                           {WidgetKind::Reminders, L"reminders"}, {WidgetKind::Photos, L"photos"},       {WidgetKind::Weather, L"weather"},
-                           {WidgetKind::Bluetooth, L"bluetooth"}, {WidgetKind::Network, L"network"},     {WidgetKind::FileBox, L"filebox"}};
+const KindName kKinds[] = {{WidgetKind::Clock, L"clock"},         {WidgetKind::Calendar, L"calendar"}, {WidgetKind::Battery, L"battery"},
+                           {WidgetKind::Digital, L"digital"},     {WidgetKind::System, L"system"},     {WidgetKind::Notes, L"notes"},
+                           {WidgetKind::Reminders, L"reminders"}, {WidgetKind::Photos, L"photos"},     {WidgetKind::Weather, L"weather"},
+                           {WidgetKind::Bluetooth, L"bluetooth"}, {WidgetKind::Network, L"network"},   {WidgetKind::FileBox, L"filebox"}};
 
 } // namespace
 
@@ -187,6 +187,86 @@ WidgetContent ParseWidgetContent(const json::JsonObject& e)
     return content;
 }
 
+json::JsonArray SerializeStashedItems(const std::vector<StashedBoxItem>& items)
+{
+    json::JsonArray arr;
+    for (const StashedBoxItem& item : items) {
+        json::JsonObject so;
+        so.SetNamedValue(L"desktop", json::JsonValue::CreateStringValue(item.desktopName));
+        so.SetNamedValue(L"box", json::JsonValue::CreateStringValue(item.boxName));
+        arr.Append(so);
+    }
+    return arr;
+}
+
+bool MergeStashedItems(std::vector<StashedBoxItem>& dst, const std::vector<StashedBoxItem>& add)
+{
+    bool modified = false;
+    for (const StashedBoxItem& item : add) {
+        const std::wstring key = FoldCase(item.desktopName);
+        if (std::ranges::none_of(dst, [&](const StashedBoxItem& cur) { return FoldCase(cur.desktopName) == key; })) {
+            dst.push_back(item);
+            modified = true;
+        }
+    }
+    return modified;
+}
+
+bool StashUnplacedManagedBox(std::wstring& raw, std::vector<std::wstring>& boxDirsToPrune)
+{
+    json::JsonObject e{nullptr};
+    WidgetKind k;
+    if (!json::JsonObject::TryParse(raw, e) || !ParseKind(std::wstring(e.GetNamedString(L"kind", L"")), k) || k != WidgetKind::FileBox)
+        return false;
+    if (!e.GetNamedBoolean(L"managed", true))
+        return false;
+    const std::wstring folder = NormalizeBoxFolderPath(std::wstring(e.GetNamedString(L"folder", L"")));
+    if (folder.empty())
+        return false;
+    const BoxStashResult stashed = StashFolderFilesToDesktop(folder);
+    if (stashed.skipped == 0)
+        boxDirsToPrune.push_back(folder);
+    if (stashed.moved <= 0)
+        return false;
+    std::vector<StashedBoxItem> existing = ParseStashedItems(e);
+    if (!MergeStashedItems(existing, stashed.items))
+        return false;
+    e.SetNamedValue(L"stashed", SerializeStashedItems(existing));
+    raw = std::wstring(e.Stringify());
+    return true;
+}
+
+bool RestoreUnplacedManagedBox(std::wstring& raw, const std::wstring& root)
+{
+    json::JsonObject e{nullptr};
+    WidgetKind k;
+    if (!json::JsonObject::TryParse(raw, e) || !ParseKind(std::wstring(e.GetNamedString(L"kind", L"")), k) || k != WidgetKind::FileBox)
+        return false;
+    if (!e.GetNamedBoolean(L"managed", true))
+        return false;
+    const std::vector<StashedBoxItem> stashed = ParseStashedItems(e);
+    if (stashed.empty())
+        return false;
+    std::wstring folder = NormalizeBoxFolderPath(std::wstring(e.GetNamedString(L"folder", L"")));
+    if (folder.empty() || (!root.empty() && IsSamePath(folder, root))) {
+        const std::wstring title = std::wstring(e.GetNamedString(L"title", L""));
+        folder = EnsureManagedBoxDir(title.empty() ? Tr(L"File Box") : title, root);
+        if (!folder.empty())
+            e.SetNamedValue(L"folder", json::JsonValue::CreateStringValue(folder));
+    }
+    if (folder.empty())
+        return false;
+    const BoxRestoreResult res = RestoreBoxFilesFromDesktop(folder, stashed);
+    if (res.remainingItems.size() == stashed.size() && res.succeeded <= 0)
+        return false;
+    if (res.remainingItems.empty())
+        e.Remove(L"stashed");
+    else
+        e.SetNamedValue(L"stashed", SerializeStashedItems(res.remainingItems));
+    raw = std::wstring(e.Stringify());
+    return true;
+}
+
 json::JsonObject SerializeWidget(WidgetKind kind, WidgetSize size, int col, int row, const WidgetContent& c)
 {
     json::JsonObject e;
@@ -218,16 +298,8 @@ json::JsonObject SerializeWidget(WidgetKind kind, WidgetSize size, int col, int 
         e.SetNamedValue(L"sortMode", json::JsonValue::CreateStringValue(BoxSortModeName(c.sortMode)));
         e.SetNamedValue(L"edgeOrder", json::JsonValue::CreateNumberValue(c.edgeOrder));
         e.SetNamedValue(L"edgePosRatio", json::JsonValue::CreateNumberValue(c.edgePosRatio));
-        if (!c.stashedItems.empty()) {
-            json::JsonArray stashed;
-            for (const StashedBoxItem& item : c.stashedItems) {
-                json::JsonObject so;
-                so.SetNamedValue(L"desktop", json::JsonValue::CreateStringValue(item.desktopName));
-                so.SetNamedValue(L"box", json::JsonValue::CreateStringValue(item.boxName));
-                stashed.Append(so);
-            }
-            e.SetNamedValue(L"stashed", stashed);
-        }
+        if (!c.stashedItems.empty())
+            e.SetNamedValue(L"stashed", SerializeStashedItems(c.stashedItems));
         if (!c.systemIcons.empty()) {
             json::JsonArray sysIcons;
             for (DesktopSystemIcon icon : c.systemIcons) {
@@ -579,24 +651,11 @@ void DesktopWidgets::StashManagedBoxesToDesktop()
     bool anyChanged = false;
     std::vector<std::wstring> boxDirsToPrune;
 
-    auto mergeStashed = [](std::vector<StashedBoxItem>& dst, const std::vector<StashedBoxItem>& add) {
-        bool modified = false;
-        for (const StashedBoxItem& item : add) {
-            const std::wstring key = FoldCase(item.desktopName);
-            const bool exists = std::ranges::any_of(dst, [&](const StashedBoxItem& cur) { return FoldCase(cur.desktopName) == key; });
-            if (!exists) {
-                dst.push_back(item);
-                modified = true;
-            }
-        }
-        return modified;
-    };
-
     for (auto& w : widgets_) {
         if (w->kind != WidgetKind::FileBox || !w->content.managed || w->content.folder.empty())
             continue;
         const BoxStashResult stashed = StashFolderFilesToDesktop(w->content.folder);
-        if (stashed.moved > 0 && mergeStashed(w->content.stashedItems, stashed.items))
+        if (stashed.moved > 0 && MergeStashedItems(w->content.stashedItems, stashed.items))
             anyChanged = true;
         if (stashed.moved > 0 || stashed.skipped > 0)
             Log(L"filebox: stashed %d item(s) to desktop (skipped %d) from %s", stashed.moved, stashed.skipped, w->content.folder.c_str());
@@ -606,35 +665,8 @@ void DesktopWidgets::StashManagedBoxesToDesktop()
 
     // Also stash managed FileBoxes currently parked in unplaced_ (e.g. after unplugging a larger display).
     for (std::wstring& raw : unplaced_) {
-        json::JsonObject e{nullptr};
-        if (!json::JsonObject::TryParse(raw, e))
-            continue;
-        WidgetKind k;
-        if (!ParseKind(std::wstring(e.GetNamedString(L"kind", L"")), k) || k != WidgetKind::FileBox)
-            continue;
-        if (!e.GetNamedBoolean(L"managed", true))
-            continue;
-        const std::wstring folder = NormalizeBoxFolderPath(std::wstring(e.GetNamedString(L"folder", L"")));
-        if (folder.empty())
-            continue;
-        const BoxStashResult stashed = StashFolderFilesToDesktop(folder);
-        if (stashed.moved > 0) {
-            std::vector<StashedBoxItem> existing = ParseStashedItems(e);
-            if (mergeStashed(existing, stashed.items)) {
-                json::JsonArray arr;
-                for (const StashedBoxItem& item : existing) {
-                    json::JsonObject so;
-                    so.SetNamedValue(L"desktop", json::JsonValue::CreateStringValue(item.desktopName));
-                    so.SetNamedValue(L"box", json::JsonValue::CreateStringValue(item.boxName));
-                    arr.Append(so);
-                }
-                e.SetNamedValue(L"stashed", arr);
-                raw = std::wstring(e.Stringify());
-                anyChanged = true;
-            }
-        }
-        if (stashed.skipped == 0)
-            boxDirsToPrune.push_back(folder);
+        if (StashUnplacedManagedBox(raw, boxDirsToPrune))
+            anyChanged = true;
     }
 
     if (anyChanged)
@@ -670,43 +702,8 @@ void DesktopWidgets::RestoreStashedBoxesFromDesktop()
     }
 
     for (std::wstring& raw : unplaced_) {
-        json::JsonObject e{nullptr};
-        if (!json::JsonObject::TryParse(raw, e))
-            continue;
-        WidgetKind k;
-        if (!ParseKind(std::wstring(e.GetNamedString(L"kind", L"")), k) || k != WidgetKind::FileBox)
-            continue;
-        if (!e.GetNamedBoolean(L"managed", true))
-            continue;
-        std::vector<StashedBoxItem> stashed = ParseStashedItems(e);
-        if (stashed.empty())
-            continue;
-        std::wstring folder = NormalizeBoxFolderPath(std::wstring(e.GetNamedString(L"folder", L"")));
-        if (folder.empty() || (!root.empty() && IsSamePath(folder, root))) {
-            const std::wstring title = std::wstring(e.GetNamedString(L"title", L""));
-            folder = EnsureManagedBoxDir(title.empty() ? Tr(L"File Box") : title, root);
-            if (!folder.empty())
-                e.SetNamedValue(L"folder", json::JsonValue::CreateStringValue(folder));
-        }
-        if (folder.empty())
-            continue;
-        const BoxRestoreResult res = RestoreBoxFilesFromDesktop(folder, stashed);
-        if (res.remainingItems.size() != stashed.size() || res.succeeded > 0) {
-            if (res.remainingItems.empty()) {
-                e.Remove(L"stashed");
-            } else {
-                json::JsonArray arr;
-                for (const StashedBoxItem& item : res.remainingItems) {
-                    json::JsonObject so;
-                    so.SetNamedValue(L"desktop", json::JsonValue::CreateStringValue(item.desktopName));
-                    so.SetNamedValue(L"box", json::JsonValue::CreateStringValue(item.boxName));
-                    arr.Append(so);
-                }
-                e.SetNamedValue(L"stashed", arr);
-            }
-            raw = std::wstring(e.Stringify());
+        if (RestoreUnplacedManagedBox(raw, root))
             anyChanged = true;
-        }
     }
 
     if (anyChanged)

@@ -1,4 +1,4 @@
-// FileBox geometry, edge-drawer layout, rollup & hover state machine, game auto-hide, drag-snap, and interactions.
+// FileBox geometry, edge-drawer layout, rollup & hover state machine, and game auto-hide.
 
 #include "ui/widget_internal.h"
 
@@ -6,9 +6,7 @@
 #include "localization.h"
 #include "log.h"
 #include "motion.h"
-#include "shell/file_box_sysicons.h"
 #include "shell/games.h"
-#include "shell/shell_launch.h"
 #include "ui/widget_stacking.h"
 
 #include <algorithm>
@@ -17,6 +15,24 @@
 namespace atrium {
 
 using namespace widget_detail;
+
+namespace {
+
+bool StepHoverDelay(bool& pending, ULONGLONG& changeAt, ULONGLONG now, UINT delayMs)
+{
+    if (!pending) {
+        pending = true;
+        changeAt = now;
+        return false;
+    }
+    if (now >= changeAt && now - changeAt >= delayMs) {
+        pending = false;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
 
 void DesktopWidgets::ApplyFileBoxGeometry(Widget& w, bool animating)
 {
@@ -64,8 +80,8 @@ void DesktopWidgets::LayoutEdgeDrawers(bool animate)
 
     std::vector<EdgeDrawerSpec> specs;
     std::vector<Widget*> drawers;
-    for (size_t i = 0; i < widgets_.size(); ++i) {
-        Widget& w = *widgets_[i];
+    for (const auto& wp : widgets_) {
+        Widget& w = *wp;
         if (w.removing || !IsEdgeDrawer(w))
             continue;
         EdgeDrawerSpec s;
@@ -88,8 +104,8 @@ void DesktopWidgets::LayoutEdgeDrawers(bool animate)
     const std::vector<EdgeDrawerLayout> layouts = ResolveEdgeDrawersLayout(specs, wa, scale, drawerAutoAlign_, CurrentBottomDockAvoidance());
 
     bool anyShown = false;
-    for (const EdgeDrawerLayout& L : layouts) {
-        Widget& w = *drawers[L.id];
+    for (const EdgeDrawerLayout& layout : layouts) {
+        Widget& w = *drawers[layout.id];
         if (!w.surface)
             continue;
         if (w.dragging)
@@ -97,28 +113,29 @@ void DesktopWidgets::LayoutEdgeDrawers(bool animate)
 
         const bool wantVisible = !w.drawerHiddenForGame && (w.content.boxExpandT > 0.001f || w.expandTarget > 0.001f);
         const RECT curRect = w.surface->Rect();
-        w.lastTabRectPx = L.tabRectPx;
-        w.lastOpenHostRectPx = L.openHostRectPx;
-        w.lastHostRectPx = L.hostRectPx;
-        w.lastVisibleDip = L.visibleInHost;
-        w.lastCornerRadius = L.cornerRadiusDip;
-        w.lastDrawerOpacity = L.opacity;
+        w.lastTabRectPx = layout.tabRectPx;
+        w.lastOpenHostRectPx = layout.openHostRectPx;
+        w.lastHostRectPx = layout.hostRectPx;
+        w.lastVisibleDip = layout.visibleInHost;
+        w.lastCornerRadius = layout.cornerRadiusDip;
+        w.lastDrawerOpacity = layout.opacity;
 
         if (wantVisible) {
             w.drawerHostMode = true;
             w.surface->SetGlassless(material_ == WidgetMaterial::Color);
-            ShapeDip sh{L.visibleInHost, L.cornerRadiusDip};
-            sh.fade = std::clamp(1.f - L.opacity, 0.f, 1.f);
+            ShapeDip sh{layout.visibleInHost, layout.cornerRadiusDip};
+            sh.fade = std::clamp(1.f - layout.opacity, 0.f, 1.f);
             if (!w.surface->Visible()) {
-                w.surface->SetRadius(L.cornerRadiusDip);
+                w.surface->SetRadius(layout.cornerRadiusDip);
                 w.surface->SetShapes({sh}, animate);
-                w.surface->Show(L.hostRectPx, false, POINT{(L.tabRectPx.left + L.tabRectPx.right) / 2, (L.tabRectPx.top + L.tabRectPx.bottom) / 2}, false);
+                w.surface->Show(layout.hostRectPx, false,
+                                POINT{(layout.tabRectPx.left + layout.tabRectPx.right) / 2, (layout.tabRectPx.top + layout.tabRectPx.bottom) / 2}, false);
                 anyShown = true;
             } else {
                 bool moved = false;
                 w.surface->SetShapes({sh}, animate);
-                if (!EqualRect(&curRect, &L.hostRectPx)) {
-                    w.surface->Move(L.hostRectPx);
+                if (!EqualRect(&curRect, &layout.hostRectPx)) {
+                    w.surface->Move(layout.hostRectPx);
                     moved = true;
                 }
                 if (!moved)
@@ -278,6 +295,102 @@ void DesktopWidgets::TickBoxAnimations()
     }
 }
 
+void DesktopWidgets::TickEdgeDrawerHover(Widget& w, ULONGLONG now, bool haveCursor, POINT cursor, const RECT& wa, const RECT& monitorRect,
+                                         const BlockedEdges& blocked, const std::vector<HWND>& widgetHwnds, bool busy)
+{
+    const bool edgeBlocked = blocked.IsBlocked(w.content.collapseMode);
+    const bool rawInTrigger = haveCursor && !edgeBlocked && !w.drawerHiddenForGame && PtInRect(&w.lastTabRectPx, cursor) != FALSE;
+    const RECT keepRect = EdgeKeepOpenRect(w.content.collapseMode, w.lastOpenHostRectPx, wa);
+    const bool rawInKeepOpen = haveCursor && !edgeBlocked && !w.drawerHiddenForGame && PtInRect(&keepRect, cursor) != FALSE;
+    if (w.expandTarget <= 0.5f && w.content.boxExpandT <= 0.05f && !rawInTrigger && !w.content.boxDragOver) {
+        w.pendingExpand = false;
+        w.pendingCollapse = false;
+        if (w.waitEdgeLeave && !rawInKeepOpen && !busy)
+            w.waitEdgeLeave = false;
+        return;
+    }
+
+    const POINT boxCenter{(w.lastOpenHostRectPx.left + w.lastOpenHostRectPx.right) / 2, (w.lastOpenHostRectPx.top + w.lastOpenHostRectPx.bottom) / 2};
+    bool desktopExposed = true;
+    if (w.expandTarget > 0.5f || rawInTrigger || (w.content.boxExpandT > 0.05f && rawInKeepOpen)) {
+        std::vector<POINT> pts{boxCenter};
+        if (haveCursor && (rawInTrigger || rawInKeepOpen))
+            pts.push_back(cursor);
+        desktopExposed = IsDesktopExposedAtPoints(pts, monitorRect, widgetHwnds);
+    }
+    const bool inTrigger = rawInTrigger && desktopExposed;
+    const bool inKeepOpen = rawInKeepOpen && desktopExposed;
+    if (w.waitEdgeLeave && !rawInTrigger && !rawInKeepOpen && !busy)
+        w.waitEdgeLeave = false;
+
+    if (w.expandTarget > 0.5f) {
+        w.pendingExpand = false;
+        if (!desktopExposed && !w.down && !w.dragging && !w.content.boxDragOver && w.transferring == 0) {
+            w.pendingCollapse = false;
+            SetBoxExpand(w, false);
+        } else if (inKeepOpen || inTrigger || busy) {
+            w.pendingCollapse = false;
+        } else {
+            if (w.hover) {
+                w.hover = false;
+                if (w.surface)
+                    w.surface->Invalidate();
+            }
+            if (StepHoverDelay(w.pendingCollapse, w.hoverChangeAt, now, kBoxHoverCollapseMs))
+                SetBoxExpand(w, false);
+        }
+        return;
+    }
+
+    w.pendingCollapse = false;
+    const bool draggingExternal = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool wantOpen = !w.waitEdgeLeave && !w.drawerHiddenForGame && (inTrigger || (w.content.boxExpandT > 0.05f && inKeepOpen) || w.content.boxDragOver);
+    if (!wantOpen) {
+        w.pendingExpand = false;
+        return;
+    }
+    const bool immediate = w.content.boxDragOver || w.content.boxExpandT > 0.05f || (inTrigger && draggingExternal);
+    if (immediate || StepHoverDelay(w.pendingExpand, w.hoverChangeAt, now, kBoxHoverExpandMs)) {
+        w.pendingExpand = false;
+        SetBoxExpand(w, true);
+    }
+}
+
+void DesktopWidgets::TickRollupBoxHover(Widget& w, ULONGLONG now, bool haveCursor, POINT cursor, const RECT& monitorRect, const std::vector<HWND>& widgetHwnds,
+                                        bool busy)
+{
+    const RECT contentRect = w.surface ? w.surface->Rect() : RECT{};
+    bool inside = haveCursor && PtInRect(&contentRect, cursor) != FALSE;
+    if (inside)
+        inside = IsDesktopExposedAtPoints({cursor}, monitorRect, widgetHwnds);
+
+    if (w.expandTarget > 0.5f) {
+        w.pendingExpand = false;
+        if (inside || busy) {
+            w.pendingCollapse = false;
+            return;
+        }
+        if (w.hover) {
+            w.hover = false;
+            if (w.surface)
+                w.surface->Invalidate();
+        }
+        if (StepHoverDelay(w.pendingCollapse, w.hoverChangeAt, now, kBoxHoverCollapseMs))
+            SetBoxExpand(w, false);
+        return;
+    }
+
+    w.pendingCollapse = false;
+    if (!inside && !w.content.boxDragOver) {
+        w.pendingExpand = false;
+        return;
+    }
+    if (w.content.boxDragOver || StepHoverDelay(w.pendingExpand, w.hoverChangeAt, now, kBoxHoverExpandMs)) {
+        w.pendingExpand = false;
+        SetBoxExpand(w, true);
+    }
+}
+
 void DesktopWidgets::TickBoxHoverTimers()
 {
     const ULONGLONG now = GetTickCount64();
@@ -288,15 +401,13 @@ void DesktopWidgets::TickBoxHoverTimers()
     MONITORINFO mi{sizeof(mi)};
     if (!monitor_ || !GetMonitorInfoW(monitor_, &mi))
         GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
+
     std::vector<HWND> widgetHwnds;
-    auto ensureWidgetHwnds = [&] {
-        if (!widgetHwnds.empty())
-            return;
-        widgetHwnds.reserve(widgets_.size());
-        for (const auto& wd : widgets_)
-            if (wd->surface && wd->surface->Hwnd())
-                widgetHwnds.push_back(wd->surface->Hwnd());
-    };
+    widgetHwnds.reserve(widgets_.size());
+    for (const auto& wd : widgets_) {
+        if (wd->surface && wd->surface->Hwnd())
+            widgetHwnds.push_back(wd->surface->Hwnd());
+    }
 
     for (auto& w : widgets_) {
         if (w->removing || w->kind != WidgetKind::FileBox || w->content.collapseMode == BoxCollapseMode::None) {
@@ -307,119 +418,10 @@ void DesktopWidgets::TickBoxHoverTimers()
             continue;
         }
         const bool busy = w->down || w->dragging || w->content.editing || w->content.boxDragOver || w->transferring > 0 || (menu && menu->Visible());
-
-        if (IsEdgeDrawer(*w)) {
-            const bool edgeBlocked = blocked.IsBlocked(w->content.collapseMode);
-            const bool rawInTrigger = haveCursor && !edgeBlocked && !w->drawerHiddenForGame && PtInRect(&w->lastTabRectPx, cursor) != FALSE;
-            const RECT keepRect = EdgeKeepOpenRect(w->content.collapseMode, w->lastOpenHostRectPx, wa);
-            const bool rawInKeepOpen = haveCursor && !edgeBlocked && !w->drawerHiddenForGame && PtInRect(&keepRect, cursor) != FALSE;
-            if (w->expandTarget <= 0.5f && w->content.boxExpandT <= 0.05f && !rawInTrigger && !w->content.boxDragOver) {
-                w->pendingExpand = false;
-                w->pendingCollapse = false;
-                if (w->waitEdgeLeave && !rawInKeepOpen && !busy)
-                    w->waitEdgeLeave = false;
-                continue;
-            }
-            const POINT boxCenter{(w->lastOpenHostRectPx.left + w->lastOpenHostRectPx.right) / 2,
-                                  (w->lastOpenHostRectPx.top + w->lastOpenHostRectPx.bottom) / 2};
-            bool desktopExposed = true;
-            if (w->expandTarget > 0.5f || rawInTrigger || (w->content.boxExpandT > 0.05f && rawInKeepOpen)) {
-                ensureWidgetHwnds();
-                std::vector<POINT> pts{boxCenter};
-                if (haveCursor && (rawInTrigger || rawInKeepOpen))
-                    pts.push_back(cursor);
-                desktopExposed = IsDesktopExposedAtPoints(pts, mi.rcMonitor, widgetHwnds);
-            }
-            const bool inTrigger = rawInTrigger && desktopExposed;
-            const bool inKeepOpen = rawInKeepOpen && desktopExposed;
-            if (w->waitEdgeLeave && !rawInTrigger && !rawInKeepOpen && !busy)
-                w->waitEdgeLeave = false;
-
-            if (w->expandTarget > 0.5f) {
-                w->pendingExpand = false;
-                if (!desktopExposed && !w->down && !w->dragging && !w->content.boxDragOver && w->transferring == 0) {
-                    w->pendingCollapse = false;
-                    SetBoxExpand(*w, false);
-                } else if (inKeepOpen || inTrigger || busy) {
-                    w->pendingCollapse = false;
-                } else {
-                    if (w->hover) {
-                        w->hover = false;
-                        if (w->surface)
-                            w->surface->Invalidate();
-                    }
-                    if (!w->pendingCollapse) {
-                        w->pendingCollapse = true;
-                        w->hoverChangeAt = now;
-                    } else if (now >= w->hoverChangeAt && now - w->hoverChangeAt >= kBoxHoverCollapseMs) {
-                        w->pendingCollapse = false;
-                        SetBoxExpand(*w, false);
-                    }
-                }
-            } else {
-                w->pendingCollapse = false;
-                const bool draggingExternal = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-                const bool wantOpen =
-                    !w->waitEdgeLeave && !w->drawerHiddenForGame && (inTrigger || (w->content.boxExpandT > 0.05f && inKeepOpen) || w->content.boxDragOver);
-                if (wantOpen) {
-                    if (w->content.boxDragOver || w->content.boxExpandT > 0.05f || (inTrigger && draggingExternal)) {
-                        w->pendingExpand = false;
-                        SetBoxExpand(*w, true);
-                    } else if (!w->pendingExpand) {
-                        w->pendingExpand = true;
-                        w->hoverChangeAt = now;
-                    } else if (now >= w->hoverChangeAt && now - w->hoverChangeAt >= kBoxHoverExpandMs) {
-                        w->pendingExpand = false;
-                        SetBoxExpand(*w, true);
-                    }
-                } else {
-                    w->pendingExpand = false;
-                }
-            }
-            continue;
-        }
-
-        const RECT contentRect = w->surface ? w->surface->Rect() : RECT{};
-        bool inside = haveCursor && PtInRect(&contentRect, cursor) != FALSE;
-        if (inside) {
-            ensureWidgetHwnds();
-            inside = IsDesktopExposedAtPoints({cursor}, mi.rcMonitor, widgetHwnds);
-        }
-        if (w->expandTarget > 0.5f) {
-            w->pendingExpand = false;
-            if (inside || busy) {
-                w->pendingCollapse = false;
-            } else {
-                if (w->hover) {
-                    w->hover = false;
-                    if (w->surface)
-                        w->surface->Invalidate();
-                }
-                if (!w->pendingCollapse) {
-                    w->pendingCollapse = true;
-                    w->hoverChangeAt = now;
-                } else if (now >= w->hoverChangeAt && now - w->hoverChangeAt >= kBoxHoverCollapseMs) {
-                    w->pendingCollapse = false;
-                    SetBoxExpand(*w, false);
-                }
-            }
-        } else {
-            w->pendingCollapse = false;
-            if (inside || w->content.boxDragOver) {
-                if (w->content.boxDragOver) {
-                    w->pendingExpand = false;
-                    SetBoxExpand(*w, true);
-                } else if (!w->pendingExpand) {
-                    w->pendingExpand = true;
-                    w->hoverChangeAt = now;
-                } else if (now >= w->hoverChangeAt && now - w->hoverChangeAt >= kBoxHoverExpandMs) {
-                    w->pendingExpand = false;
-                    SetBoxExpand(*w, true);
-                }
-            } else {
-                w->pendingExpand = false;
-            }
-        }
+        if (IsEdgeDrawer(*w))
+            TickEdgeDrawerHover(*w, now, haveCursor, cursor, wa, mi.rcMonitor, blocked, widgetHwnds, busy);
+        else
+            TickRollupBoxHover(*w, now, haveCursor, cursor, mi.rcMonitor, widgetHwnds, busy);
     }
     EnsureBoxHoverWatch();
 }
@@ -593,229 +595,6 @@ bool DesktopWidgets::AddFileBox(WidgetSize size, const std::wstring& title, cons
     }
     Save();
     return true;
-}
-
-bool DesktopWidgets::HandleFileBoxMouseMove(Widget& w, POINT screen)
-{
-    if (w.kind != WidgetKind::FileBox)
-        return false;
-
-    const bool inside = w.surface && [&] {
-        if (IsEdgeDrawer(w)) {
-            const RECT keepRect = EdgeKeepOpenRect(w.content.collapseMode, w.lastOpenHostRectPx, DrawerWorkArea());
-            return PtInRect(&keepRect, screen) != FALSE || PtInRect(&w.lastTabRectPx, screen) != FALSE;
-        }
-        const RECT r = w.surface->Rect();
-        return PtInRect(&r, screen) != FALSE;
-    }();
-
-    if (!inside) {
-        if (w.content.boxHoverItem != -1) {
-            w.content.boxHoverItem = -1;
-            if (w.surface)
-                w.surface->Invalidate();
-        }
-        return true;
-    }
-
-    w.pendingCollapse = false;
-    if (w.content.collapseMode != BoxCollapseMode::None && w.expandTarget < 0.5f && !w.pendingExpand && !w.down && !w.waitEdgeLeave) {
-        w.pendingExpand = true;
-        w.hoverChangeAt = GetTickCount64();
-        EnsureBoxHoverWatch();
-    }
-
-    if (w.down || w.dragging || !w.surface)
-        return true;
-
-    const POINT client = w.surface->ScreenToContent(screen);
-    const float s = w.surface->Scale();
-    const D2D1_POINT_2F p{float(client.x) / s, float(client.y) / s};
-    int nextHover = -1;
-    for (const WidgetHit& h : w.hits) {
-        if (h.id.starts_with(L"file:") && p.x >= h.rect.left && p.x < h.rect.right && p.y >= h.rect.top && p.y < h.rect.bottom) {
-            nextHover = _wtoi(h.id.c_str() + 5);
-            break;
-        }
-    }
-    if (nextHover != w.content.boxHoverItem) {
-        w.content.boxHoverItem = nextHover;
-        w.surface->Invalidate();
-    }
-    return true;
-}
-
-bool DesktopWidgets::HandleFileBoxMouseLeave(Widget& w)
-{
-    if (w.kind != WidgetKind::FileBox)
-        return false;
-    w.pendingExpand = false;
-    if (w.content.boxHoverItem != -1) {
-        w.content.boxHoverItem = -1;
-        if (w.surface)
-            w.surface->Invalidate();
-    }
-    if (w.content.collapseMode != BoxCollapseMode::None && !w.down && !w.dragging && !w.content.editing) {
-        w.pendingCollapse = true;
-        w.hoverChangeAt = GetTickCount64();
-        EnsureBoxHoverWatch();
-    }
-    return true;
-}
-
-bool DesktopWidgets::HandleFileBoxWheel(Widget& w, WPARAM wp)
-{
-    if (w.kind != WidgetKind::FileBox || !w.surface)
-        return false;
-    const FileBoxGridMetrics m = ComputeFileBoxGrid(WidgetWidth(w.size), WidgetHeight(w.size), w.content.boxItems.size(),
-                                                      !IsEdgeDrawer(w), w.content.boxDragOver);
-    if (m.scrollMax <= 0.5f)
-        return true;
-    const float step = float(GET_WHEEL_DELTA_WPARAM(wp)) / float(WHEEL_DELTA) * (kBoxRowHeight * 0.75f);
-    w.content.scroll = std::clamp(w.content.scroll - step, 0.f, m.scrollMax);
-    w.content.boxScrollAlpha = 0.75f;
-    w.lastScrollAt = GetTickCount64();
-    SetTimer(host_, kBoxAnimTimer, 15, nullptr);
-    w.surface->Invalidate();
-    return true;
-}
-
-bool DesktopWidgets::HandleFileBoxClick(Widget& w, POINT content)
-{
-    if (w.kind != WidgetKind::FileBox || !w.surface)
-        return false;
-    if (IsEdgeDrawer(w) && !w.drawerHostMode) {
-        SetBoxExpand(w, true);
-        return true;
-    }
-    const float s = w.surface->Scale();
-    const D2D1_POINT_2F p{float(content.x) / s, float(content.y) / s};
-    for (const WidgetHit& h : w.hits) {
-        if (h.id == L"caret")
-            continue;
-        if (p.x < h.rect.left || p.x >= h.rect.right || p.y < h.rect.top || p.y >= h.rect.bottom)
-            continue;
-        if (h.id == L"box:pin") {
-            EndEdit(w);
-            SetBoxCollapseMode(w, w.content.collapseMode == BoxCollapseMode::None ? BoxCollapseMode::Rollup : BoxCollapseMode::None);
-            return true;
-        }
-        if (h.id == L"box:menu") {
-            POINT screen;
-            GetCursorPos(&screen);
-            ShowFileBoxMenu(w, screen);
-            return true;
-        }
-        if (h.id == L"box:title") {
-            if (w.content.editing)
-                return true;
-            EndEdit(w);
-            if (w.content.collapseMode == BoxCollapseMode::Rollup && w.expandTarget < 0.5f)
-                SetBoxExpand(w, true);
-            return true;
-        }
-        if (h.id.starts_with(L"file:")) {
-            EndEdit(w);
-            const size_t idx = size_t(_wtoi(h.id.c_str() + 5));
-            if (idx < w.content.boxItems.size()) {
-                const BoxVisualItem& it = w.content.boxItems[idx];
-                if (it.isSystemIcon) {
-                    LaunchDesktopSystemIcon(it.systemIcon);
-                } else {
-                    LaunchRequest req;
-                    req.target = it.fullPath;
-                    req.verb = L"open";
-                    req.kind = it.isDir ? LaunchTargetKind::Folder : it.isShortcut ? LaunchTargetKind::Shortcut : LaunchTargetKind::Document;
-                    req.privilege = LaunchPrivilege::ShellDefault;
-                    ShellLaunchAsync(std::move(req));
-                }
-            }
-            return true;
-        }
-    }
-    EndEdit(w);
-    return true;
-}
-
-bool DesktopWidgets::HandleFileBoxDblClick(Widget& w, POINT content)
-{
-    if (w.kind != WidgetKind::FileBox || !w.surface)
-        return false;
-    const float s = w.surface->Scale();
-    const D2D1_POINT_2F p{float(content.x) / s, float(content.y) / s};
-    for (const WidgetHit& h : w.hits) {
-        if (h.id == L"box:title" && p.x >= h.rect.left && p.x < h.rect.right && p.y >= h.rect.top && p.y < h.rect.bottom) {
-            StartEdit(w, -2);
-            return true;
-        }
-    }
-    return false;
-}
-
-bool DesktopWidgets::HandleFileBoxFinishDrag(Widget& w)
-{
-    if (w.kind != WidgetKind::FileBox || !w.surface)
-        return false;
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    const RECT wa = DrawerWorkArea();
-    const BottomDockAvoidance dock = CurrentBottomDockAvoidance();
-    const float s = Scale();
-
-    auto adjustRatioForBottomDock = [&](BoxCollapseMode mode, float ratio) {
-        if (mode != BoxCollapseMode::EdgeBottom || !dock.hasBottomBar)
-            return ratio;
-        const long dockCenter =
-            (dock.barRectPx.right > dock.barRectPx.left) ? (dock.barRectPx.left + dock.barRectPx.right) / 2 : (wa.left + wa.right) / 2;
-        return (cursor.x < dockCenter) ? std::min(ratio, 0.49f) : std::max(ratio, 0.51f);
-    };
-
-    if (IsEdgeDrawer(w)) {
-        if (ShouldDetachFromEdge(w.content.collapseMode, cursor, wa, s)) {
-            const RECT gridWa = WorkArea();
-            const float col = (float(cursor.x - gridWa.left) / s - kMargin) / (kWidgetCell + kWidgetGap);
-            const float row = (float(cursor.y - gridWa.top) / s - kMargin) / (kWidgetCell + kWidgetGap);
-            int c = 0, r = 0;
-            if (FreeCellNear(col, row, w.size, &w, c, r)) {
-                w.col = c;
-                w.row = r;
-            }
-            SetBoxCollapseMode(w, BoxCollapseMode::Rollup);
-            return true;
-        }
-
-        const float ratio = adjustRatioForBottomDock(w.content.collapseMode, EdgeCursorRatio(w.content.collapseMode, cursor, wa));
-        w.content.edgePosRatio = ratio;
-
-        if (drawerAutoAlign_) {
-            std::vector<Widget*> sameEdge;
-            for (auto& other : widgets_) {
-                if (other->kind == WidgetKind::FileBox && other->content.collapseMode == w.content.collapseMode)
-                    sameEdge.push_back(other.get());
-            }
-            std::sort(sameEdge.begin(), sameEdge.end(), [&](const Widget* a, const Widget* b) {
-                const float ra = (a == &w) ? ratio : a->content.edgePosRatio;
-                const float rb = (b == &w) ? ratio : b->content.edgePosRatio;
-                if (std::fabs(ra - rb) > 0.001f)
-                    return ra < rb;
-                return a->content.edgeOrder < b->content.edgeOrder;
-            });
-            for (int i = 0; i < int(sameEdge.size()); ++i)
-                sameEdge[size_t(i)]->content.edgeOrder = i;
-        }
-        LayoutEdgeDrawers(true);
-        Save();
-        return true;
-    }
-
-    const std::optional<BoxCollapseMode> snap =
-        DetectEdgeSnap(cursor, w.surface->Rect(), wa, s, barEdge_, barVisible_, dock, CurrentBlockedDrawerEdges());
-    if (snap.has_value()) {
-        const float ratio = adjustRatioForBottomDock(*snap, EdgeCursorRatio(*snap, cursor, wa));
-        SetBoxCollapseMode(w, *snap, ratio);
-        return true;
-    }
-    return false;
 }
 
 } // namespace atrium
