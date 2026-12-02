@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -403,11 +404,9 @@ bool TestLockedFilesAndAtomicCrossMove()
     }
     SetFileAttributesW(roDst.c_str(), FILE_ATTRIBUTE_NORMAL);
 
-    for (const auto& entry : std::filesystem::directory_iterator(dstDir)) {
-        if (!Require(!entry.path().filename().wstring().starts_with(L".atrium-tmp-"), "no stray .atrium-tmp files left behind"))
-            return false;
-    }
-    return true;
+    return std::ranges::all_of(std::filesystem::directory_iterator(dstDir), std::filesystem::directory_iterator{}, [](const auto& entry) {
+        return Require(!entry.path().filename().wstring().starts_with(L".atrium-tmp-"), "no stray .atrium-tmp files left behind");
+    });
 }
 
 bool TestHiddenFilesSyncDomainsAndLockedRestore()

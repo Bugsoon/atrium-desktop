@@ -405,6 +405,57 @@ inline BottomFreeSpans ComputeBottomFreeSpans(RECT workPx, float scale, const Bo
 
 inline bool CanDockAtBottomEdge(RECT workPx, float scale, const BottomDockAvoidance& dock) { return ComputeBottomFreeSpans(workPx, scale, dock).allowed; }
 
+namespace detail {
+
+inline void LayoutSplitBottomDrawers(const std::vector<const EdgeDrawerSpec*>& group, const EdgeWorkMetrics& wm, const BottomFreeSpans& bottomSpans,
+                                     std::vector<EdgeDrawerLayout>& results)
+{
+    const float leftLen = std::max(0.f, bottomSpans.leftEnd - bottomSpans.leftStart);
+    const float rightLen = std::max(0.f, bottomSpans.rightEnd - bottomSpans.rightStart);
+    const bool useLeft = leftLen >= kBoxTabShrinkFloor;
+    const bool useRight = rightLen >= kBoxTabShrinkFloor;
+    std::vector<const EdgeDrawerSpec*> leftGroup, rightGroup;
+    for (const EdgeDrawerSpec* s : group) {
+        const bool goLeft = (useLeft && useRight) ? (s->edgePosRatio < 0.5f) : (useLeft ? true : (useRight ? false : (leftLen >= rightLen)));
+        if (goLeft)
+            leftGroup.push_back(s);
+        else
+            rightGroup.push_back(s);
+    }
+    LayoutEdgeDrawerSegment(leftGroup, BoxCollapseMode::EdgeBottom, wm, bottomSpans.leftStart, bottomSpans.leftEnd, true, false, useLeft && useRight, results);
+    LayoutEdgeDrawerSegment(rightGroup, BoxCollapseMode::EdgeBottom, wm, bottomSpans.rightStart, bottomSpans.rightEnd, false, true, useLeft && useRight,
+                            results);
+}
+
+inline void LayoutEdgeDrawerGroup(const std::vector<EdgeDrawerSpec>& specs, BoxCollapseMode edge, const EdgeWorkMetrics& wm, const BottomFreeSpans& bottomSpans,
+                                  std::vector<EdgeDrawerLayout>& results)
+{
+    std::vector<const EdgeDrawerSpec*> group;
+    for (const auto& s : specs) {
+        if (s.edge == edge)
+            group.push_back(&s);
+    }
+    if (group.empty())
+        return;
+
+    std::ranges::sort(group, [](const EdgeDrawerSpec* a, const EdgeDrawerSpec* b) {
+        if (a->edgeOrder != b->edgeOrder)
+            return a->edgeOrder < b->edgeOrder;
+        return a->id < b->id;
+    });
+
+    if (edge == BoxCollapseMode::EdgeBottom && bottomSpans.split) {
+        LayoutSplitBottomDrawers(group, wm, bottomSpans, results);
+        return;
+    }
+    const bool horiz = IsHorizontalEdgeDrawer(edge);
+    const float segStart = (horiz ? wm.workL : wm.workT) + kBoxEdgeMarginDip;
+    const float segEnd = (horiz ? wm.workR : wm.workB) - kBoxEdgeMarginDip;
+    LayoutEdgeDrawerSegment(group, edge, wm, segStart, segEnd, false, false, false, results);
+}
+
+} // namespace detail
+
 inline std::vector<EdgeDrawerLayout> ResolveEdgeDrawersLayout(const std::vector<EdgeDrawerSpec>& specs, RECT workPx, float scale, bool autoAlign,
                                                               const BottomDockAvoidance& dock = {})
 {
@@ -423,44 +474,8 @@ inline std::vector<EdgeDrawerLayout> ResolveEdgeDrawersLayout(const std::vector<
     wm.autoAlign = autoAlign;
     const BottomFreeSpans bottomSpans = ComputeBottomFreeSpans(workPx, scale, dock);
 
-    for (BoxCollapseMode edge : {BoxCollapseMode::EdgeTop, BoxCollapseMode::EdgeBottom, BoxCollapseMode::EdgeLeft, BoxCollapseMode::EdgeRight}) {
-        std::vector<const EdgeDrawerSpec*> group;
-        for (const auto& s : specs) {
-            if (s.edge == edge)
-                group.push_back(&s);
-        }
-        if (group.empty())
-            continue;
-
-        std::ranges::sort(group, [](const EdgeDrawerSpec* a, const EdgeDrawerSpec* b) {
-            if (a->edgeOrder != b->edgeOrder)
-                return a->edgeOrder < b->edgeOrder;
-            return a->id < b->id;
-        });
-
-        const bool horiz = IsHorizontalEdgeDrawer(edge);
-        if (edge == BoxCollapseMode::EdgeBottom && bottomSpans.split) {
-            const float leftLen = std::max(0.f, bottomSpans.leftEnd - bottomSpans.leftStart);
-            const float rightLen = std::max(0.f, bottomSpans.rightEnd - bottomSpans.rightStart);
-            const bool useLeft = leftLen >= kBoxTabShrinkFloor;
-            const bool useRight = rightLen >= kBoxTabShrinkFloor;
-            std::vector<const EdgeDrawerSpec*> leftGroup, rightGroup;
-            for (const EdgeDrawerSpec* s : group) {
-                const bool goLeft = (useLeft && useRight) ? (s->edgePosRatio < 0.5f) : (useLeft ? true : (useRight ? false : (leftLen >= rightLen)));
-                if (goLeft)
-                    leftGroup.push_back(s);
-                else
-                    rightGroup.push_back(s);
-            }
-            detail::LayoutEdgeDrawerSegment(leftGroup, edge, wm, bottomSpans.leftStart, bottomSpans.leftEnd, true, false, useLeft && useRight, results);
-            detail::LayoutEdgeDrawerSegment(rightGroup, edge, wm, bottomSpans.rightStart, bottomSpans.rightEnd, false, true, useLeft && useRight, results);
-        } else {
-            const float segStart = (horiz ? wm.workL : wm.workT) + kBoxEdgeMarginDip;
-            const float segEnd = (horiz ? wm.workR : wm.workB) - kBoxEdgeMarginDip;
-            detail::LayoutEdgeDrawerSegment(group, edge, wm, segStart, segEnd, false, false, false, results);
-        }
-    }
-
+    for (BoxCollapseMode edge : {BoxCollapseMode::EdgeTop, BoxCollapseMode::EdgeBottom, BoxCollapseMode::EdgeLeft, BoxCollapseMode::EdgeRight})
+        detail::LayoutEdgeDrawerGroup(specs, edge, wm, bottomSpans, results);
     return results;
 }
 

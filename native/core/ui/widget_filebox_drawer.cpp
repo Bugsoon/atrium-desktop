@@ -32,6 +32,47 @@ bool StepHoverDelay(bool& pending, ULONGLONG& changeAt, ULONGLONG now, UINT dela
     return false;
 }
 
+bool CheckDrawerDesktopExposed(const RECT& openHostRectPx, bool haveCursor, POINT cursor, bool includeCursor, const RECT& monitorRect,
+                               const std::vector<HWND>& widgetHwnds)
+{
+    const POINT boxCenter{(openHostRectPx.left + openHostRectPx.right) / 2, (openHostRectPx.top + openHostRectPx.bottom) / 2};
+    std::vector<POINT> pts{boxCenter};
+    if (haveCursor && includeCursor)
+        pts.push_back(cursor);
+    return IsDesktopExposedAtPoints(pts, monitorRect, widgetHwnds);
+}
+
+bool ShouldCollapseExpandedDrawer(bool& hover, bool& pendingCollapse, ULONGLONG& hoverChangeAt, bool& invalidateHover, ULONGLONG now, bool desktopExposed,
+                                  bool keepOpen, bool busy, bool lockedOpen)
+{
+    if (!desktopExposed && !lockedOpen) {
+        pendingCollapse = false;
+        return true;
+    }
+    if (keepOpen || busy) {
+        pendingCollapse = false;
+        return false;
+    }
+    if (hover) {
+        hover = false;
+        invalidateHover = true;
+    }
+    return StepHoverDelay(pendingCollapse, hoverChangeAt, now, kBoxHoverCollapseMs);
+}
+
+bool ShouldExpandCollapsedDrawer(bool& pendingExpand, ULONGLONG& hoverChangeAt, ULONGLONG now, bool wantOpen, bool immediate)
+{
+    if (!wantOpen) {
+        pendingExpand = false;
+        return false;
+    }
+    if (immediate || StepHoverDelay(pendingExpand, hoverChangeAt, now, kBoxHoverExpandMs)) {
+        pendingExpand = false;
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 void DesktopWidgets::ApplyFileBoxGeometry(Widget& w, bool animating)
@@ -298,10 +339,10 @@ void DesktopWidgets::TickBoxAnimations()
 void DesktopWidgets::TickEdgeDrawerHover(Widget& w, ULONGLONG now, bool haveCursor, POINT cursor, const RECT& wa, const RECT& monitorRect,
                                          const BlockedEdges& blocked, const std::vector<HWND>& widgetHwnds, bool busy)
 {
-    const bool edgeBlocked = blocked.IsBlocked(w.content.collapseMode);
-    const bool rawInTrigger = haveCursor && !edgeBlocked && !w.drawerHiddenForGame && PtInRect(&w.lastTabRectPx, cursor) != FALSE;
+    const bool activeEdge = haveCursor && !blocked.IsBlocked(w.content.collapseMode) && !w.drawerHiddenForGame;
+    const bool rawInTrigger = activeEdge && PtInRect(&w.lastTabRectPx, cursor) != FALSE;
     const RECT keepRect = EdgeKeepOpenRect(w.content.collapseMode, w.lastOpenHostRectPx, wa);
-    const bool rawInKeepOpen = haveCursor && !edgeBlocked && !w.drawerHiddenForGame && PtInRect(&keepRect, cursor) != FALSE;
+    const bool rawInKeepOpen = activeEdge && PtInRect(&keepRect, cursor) != FALSE;
     if (w.expandTarget <= 0.5f && w.content.boxExpandT <= 0.05f && !rawInTrigger && !w.content.boxDragOver) {
         w.pendingExpand = false;
         w.pendingCollapse = false;
@@ -310,14 +351,9 @@ void DesktopWidgets::TickEdgeDrawerHover(Widget& w, ULONGLONG now, bool haveCurs
         return;
     }
 
-    const POINT boxCenter{(w.lastOpenHostRectPx.left + w.lastOpenHostRectPx.right) / 2, (w.lastOpenHostRectPx.top + w.lastOpenHostRectPx.bottom) / 2};
-    bool desktopExposed = true;
-    if (w.expandTarget > 0.5f || rawInTrigger || (w.content.boxExpandT > 0.05f && rawInKeepOpen)) {
-        std::vector<POINT> pts{boxCenter};
-        if (haveCursor && (rawInTrigger || rawInKeepOpen))
-            pts.push_back(cursor);
-        desktopExposed = IsDesktopExposedAtPoints(pts, monitorRect, widgetHwnds);
-    }
+    const bool needExposureCheck = w.expandTarget > 0.5f || rawInTrigger || (w.content.boxExpandT > 0.05f && rawInKeepOpen);
+    const bool desktopExposed =
+        !needExposureCheck || CheckDrawerDesktopExposed(w.lastOpenHostRectPx, haveCursor, cursor, rawInTrigger || rawInKeepOpen, monitorRect, widgetHwnds);
     const bool inTrigger = rawInTrigger && desktopExposed;
     const bool inKeepOpen = rawInKeepOpen && desktopExposed;
     if (w.waitEdgeLeave && !rawInTrigger && !rawInKeepOpen && !busy)
@@ -325,35 +361,23 @@ void DesktopWidgets::TickEdgeDrawerHover(Widget& w, ULONGLONG now, bool haveCurs
 
     if (w.expandTarget > 0.5f) {
         w.pendingExpand = false;
-        if (!desktopExposed && !w.down && !w.dragging && !w.content.boxDragOver && w.transferring == 0) {
-            w.pendingCollapse = false;
+        bool invalidateHover = false;
+        const bool lockedOpen = w.down || w.dragging || w.content.boxDragOver || w.transferring > 0;
+        const bool collapse = ShouldCollapseExpandedDrawer(w.hover, w.pendingCollapse, w.hoverChangeAt, invalidateHover, now, desktopExposed,
+                                                           inKeepOpen || inTrigger, busy, lockedOpen);
+        if (invalidateHover && w.surface)
+            w.surface->Invalidate();
+        if (collapse)
             SetBoxExpand(w, false);
-        } else if (inKeepOpen || inTrigger || busy) {
-            w.pendingCollapse = false;
-        } else {
-            if (w.hover) {
-                w.hover = false;
-                if (w.surface)
-                    w.surface->Invalidate();
-            }
-            if (StepHoverDelay(w.pendingCollapse, w.hoverChangeAt, now, kBoxHoverCollapseMs))
-                SetBoxExpand(w, false);
-        }
         return;
     }
 
     w.pendingCollapse = false;
     const bool draggingExternal = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     const bool wantOpen = !w.waitEdgeLeave && !w.drawerHiddenForGame && (inTrigger || (w.content.boxExpandT > 0.05f && inKeepOpen) || w.content.boxDragOver);
-    if (!wantOpen) {
-        w.pendingExpand = false;
-        return;
-    }
     const bool immediate = w.content.boxDragOver || w.content.boxExpandT > 0.05f || (inTrigger && draggingExternal);
-    if (immediate || StepHoverDelay(w.pendingExpand, w.hoverChangeAt, now, kBoxHoverExpandMs)) {
-        w.pendingExpand = false;
+    if (ShouldExpandCollapsedDrawer(w.pendingExpand, w.hoverChangeAt, now, wantOpen, immediate))
         SetBoxExpand(w, true);
-    }
 }
 
 void DesktopWidgets::TickRollupBoxHover(Widget& w, ULONGLONG now, bool haveCursor, POINT cursor, const RECT& monitorRect, const std::vector<HWND>& widgetHwnds,
