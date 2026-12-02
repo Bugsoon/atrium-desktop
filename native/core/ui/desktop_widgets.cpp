@@ -149,12 +149,13 @@ void DesktopWidgets::SetEnabled(bool on)
         KillTimer(host_, kCaretTimer);
         KillTimer(host_, kBoxAnimTimer);
         KillTimer(host_, kBoxHoverTimer);
+        boxHoverIntervalMs_ = 0;
         KillTimer(host_, kBoxWatchTimer);
         if (KillTimer(host_, kSaveTimer))
             Save(); // typing not saved yet
         for (auto& w : widgets_)
             TeardownFileBox(*w);
-        StopFileWorker();
+        StopFileWorker(false);
         if (!skipStashOnExit_)
             StashManagedBoxesToDesktop();
         Clear();
@@ -169,6 +170,7 @@ void DesktopWidgets::SetMonitor(HMONITOR monitor, bool refresh)
         return;
     monitor_ = monitor;
     if (enabled_) {
+        RestoreConflictingEdgeDrawers();
         for (auto& w : widgets_)
             if (!IsEdgeDrawer(*w))
                 Place(*w, false);
@@ -214,10 +216,13 @@ void DesktopWidgets::SetStageSide(int side)
     if (side == stageSide_)
         return;
     stageSide_ = side;
-    if (enabled_)
+    if (enabled_) {
+        RestoreConflictingEdgeDrawers();
         for (auto& w : widgets_)
             if (!IsEdgeDrawer(*w))
                 Place(*w, true);
+        LayoutEdgeDrawers(false);
+    }
 }
 
 void DesktopWidgets::SetBarEdge(BarEdge edge) { SetBarMetrics(barVisible_, edge, barRectPx_, baseBarWidthPx_); }
@@ -388,7 +393,6 @@ void DesktopWidgets::RemoveNow(Widget& w)
         return;
     const bool wasEdge = IsEdgeDrawer(**it);
     TeardownFileBox(**it);
-    ReleaseBoxSystemIcons(**it);
     std::unique_ptr<Widget> gone = std::move(*it);
     widgets_.erase(it);
     if (gone->surface)
@@ -516,6 +520,7 @@ void DesktopWidgets::OnDisplayChanged()
         monitor_ = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
         Log(L"widgets: display missing; falling back to primary %p", monitor_);
     }
+    RestoreConflictingEdgeDrawers();
     for (auto& wd : widgets_)
         if (!IsEdgeDrawer(*wd))
             Place(*wd, false);

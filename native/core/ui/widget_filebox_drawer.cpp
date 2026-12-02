@@ -182,18 +182,50 @@ void DesktopWidgets::EnsureBoxHoverWatch()
 {
     if (!enabled_ || !host_)
         return;
-    const bool need = std::ranges::any_of(widgets_, [](const auto& w) {
+    bool hasEdge = false;
+    bool needFast = false;
+    for (const auto& w : widgets_) {
         if (w->removing || w->kind != WidgetKind::FileBox)
-            return false;
+            continue;
+        if (w->transferring > 0 || w->pendingExpand || w->pendingCollapse || w->expandTarget > 0.01f ||
+            (w->content.collapseMode != BoxCollapseMode::None && w->content.boxExpandT > 0.01f)) {
+            needFast = true;
+            break;
+        }
         if (IsEdgeDrawer(*w))
-            return true;
-        return w->transferring > 0 || (w->content.collapseMode == BoxCollapseMode::Rollup &&
-                                      (w->expandTarget > 0.01f || w->content.boxExpandT > 0.01f || w->pendingExpand || w->pendingCollapse));
-    });
-    if (need)
-        SetTimer(host_, kBoxHoverTimer, 40, nullptr);
-    else
-        KillTimer(host_, kBoxHoverTimer);
+            hasEdge = true;
+    }
+
+    if (!needFast && !hasEdge) {
+        if (boxHoverIntervalMs_ != 0) {
+            KillTimer(host_, kBoxHoverTimer);
+            boxHoverIntervalMs_ = 0;
+        }
+        return;
+    }
+
+    // Idle edge drawers stay responsive while avoiding a constant 25 Hz poll until the pointer approaches an edge.
+    UINT desiredMs = needFast ? 40 : 120;
+    if (!needFast && hasEdge) {
+        POINT cursor{};
+        if (GetCursorPos(&cursor) != FALSE) {
+            constexpr long kNearEdgePx = 32;
+            for (const auto& w : widgets_) {
+                if (w->removing || !IsEdgeDrawer(*w) || w->drawerHiddenForGame)
+                    continue;
+                RECT nearRect = w->lastTabRectPx;
+                InflateRect(&nearRect, kNearEdgePx, kNearEdgePx);
+                if (PtInRect(&nearRect, cursor) != FALSE) {
+                    desiredMs = 40;
+                    break;
+                }
+            }
+        }
+    }
+    if (boxHoverIntervalMs_ != desiredMs) {
+        SetTimer(host_, kBoxHoverTimer, desiredMs, nullptr);
+        boxHoverIntervalMs_ = desiredMs;
+    }
 }
 
 void DesktopWidgets::TickBoxAnimations()
@@ -252,6 +284,7 @@ void DesktopWidgets::TickBoxHoverTimers()
     POINT cursor{};
     const bool haveCursor = GetCursorPos(&cursor) != FALSE;
     const RECT wa = DrawerWorkArea();
+    const BlockedEdges blocked = CurrentBlockedDrawerEdges();
     MONITORINFO mi{sizeof(mi)};
     if (!monitor_ || !GetMonitorInfoW(monitor_, &mi))
         GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
@@ -276,9 +309,17 @@ void DesktopWidgets::TickBoxHoverTimers()
         const bool busy = w->down || w->dragging || w->content.editing || w->content.boxDragOver || w->transferring > 0 || (menu && menu->Visible());
 
         if (IsEdgeDrawer(*w)) {
-            const bool rawInTrigger = haveCursor && !w->drawerHiddenForGame && PtInRect(&w->lastTabRectPx, cursor) != FALSE;
+            const bool edgeBlocked = blocked.IsBlocked(w->content.collapseMode);
+            const bool rawInTrigger = haveCursor && !edgeBlocked && !w->drawerHiddenForGame && PtInRect(&w->lastTabRectPx, cursor) != FALSE;
             const RECT keepRect = EdgeKeepOpenRect(w->content.collapseMode, w->lastOpenHostRectPx, wa);
-            const bool rawInKeepOpen = haveCursor && !w->drawerHiddenForGame && PtInRect(&keepRect, cursor) != FALSE;
+            const bool rawInKeepOpen = haveCursor && !edgeBlocked && !w->drawerHiddenForGame && PtInRect(&keepRect, cursor) != FALSE;
+            if (w->expandTarget <= 0.5f && w->content.boxExpandT <= 0.05f && !rawInTrigger && !w->content.boxDragOver) {
+                w->pendingExpand = false;
+                w->pendingCollapse = false;
+                if (w->waitEdgeLeave && !rawInKeepOpen && !busy)
+                    w->waitEdgeLeave = false;
+                continue;
+            }
             const POINT boxCenter{(w->lastOpenHostRectPx.left + w->lastOpenHostRectPx.right) / 2,
                                   (w->lastOpenHostRectPx.top + w->lastOpenHostRectPx.bottom) / 2};
             bool desktopExposed = true;
@@ -399,6 +440,47 @@ void DesktopWidgets::UpdateDrawerGameVisibility()
         LayoutEdgeDrawers(false);
 }
 
+BlockedEdges DesktopWidgets::CurrentBlockedDrawerEdges() const
+{
+    MONITORINFO mi{sizeof(mi)};
+    HMONITOR mon = monitor_;
+    if (!mon || !GetMonitorInfoW(mon, &mi)) {
+        mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        GetMonitorInfoW(mon, &mi);
+    }
+
+    std::vector<RECT> allMonitors;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR, HDC, LPRECT rc, LPARAM lp) -> BOOL {
+            if (rc)
+                reinterpret_cast<std::vector<RECT>*>(lp)->push_back(*rc);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&allMonitors));
+
+    BlockedEdges blocked = DetectInteriorMonitorEdges(mi.rcMonitor, allMonitors);
+    if (stageSide_ < 0)
+        blocked.left = true;
+    else if (stageSide_ > 0)
+        blocked.right = true;
+    return blocked;
+}
+
+void DesktopWidgets::RestoreConflictingEdgeDrawers()
+{
+    if (!enabled_)
+        return;
+    const BlockedEdges blocked = CurrentBlockedDrawerEdges();
+    std::vector<Widget*> conflicted;
+    for (auto& w : widgets_) {
+        if (!w->removing && IsEdgeDrawer(*w) && blocked.IsBlocked(w->content.collapseMode))
+            conflicted.push_back(w.get());
+    }
+    for (Widget* w : conflicted)
+        SetBoxCollapseMode(*w, BoxCollapseMode::Rollup);
+}
+
 void DesktopWidgets::SetBoxCollapseMode(Widget& w, BoxCollapseMode mode, float initialEdgeRatio)
 {
     if (w.kind != WidgetKind::FileBox || w.content.collapseMode == mode)
@@ -472,7 +554,7 @@ bool DesktopWidgets::AddFileBox(WidgetSize size, const std::wstring& title, cons
     const std::wstring chosenTitle = title.empty() ? Tr(L"File Box") : title;
     std::wstring resolvedFolder = folder;
     if (resolvedFolder.empty() && managed)
-        resolvedFolder = AtriumBoxesRootDir();
+        resolvedFolder = EnsureManagedBoxDir(chosenTitle);
 
     int c = 0, r = 0;
     if (!IsEdgeDrawerMode(mode) && !FreeCellNear(0, 0, size, nullptr, c, r)) {
@@ -726,7 +808,8 @@ bool DesktopWidgets::HandleFileBoxFinishDrag(Widget& w)
         return true;
     }
 
-    const std::optional<BoxCollapseMode> snap = DetectEdgeSnap(cursor, w.surface->Rect(), wa, s, barEdge_, barVisible_, dock);
+    const std::optional<BoxCollapseMode> snap =
+        DetectEdgeSnap(cursor, w.surface->Rect(), wa, s, barEdge_, barVisible_, dock, CurrentBlockedDrawerEdges());
     if (snap.has_value()) {
         const float ratio = adjustRatioForBottomDock(*snap, EdgeCursorRatio(*snap, cursor, wa));
         SetBoxCollapseMode(w, *snap, ratio);

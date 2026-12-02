@@ -54,12 +54,15 @@ public:
     bool DrawerAutoAlign() const { return drawerAutoAlign_; }
     void SetDrawerAutoAlign(bool on);
     void SetSkipStashOnExit(bool skip) { skipStashOnExit_ = skip; }
+    void OpenManagedBoxesFolder();
+    void ReturnAllManagedBoxesToDesktop();
     void OnShellRestart();
     static bool ParseNames(const std::wstring& kind, const std::wstring& size, WidgetKind& outKind, WidgetSize& outSize);
 
     std::function<void()> onCalendar;    // a calendar widget was clicked
     std::function<void()> onAddWidgets;  // "添加小组件…": the settings app's widget gallery
     std::function<void()> onStatusRequest;
+    std::function<void(const std::wstring& title, const std::wstring& body)> onNotice;
     GlassMenu* menu = nullptr;           // a widget's menu (main's)
 
 private:
@@ -157,13 +160,12 @@ private:
     void QueueBoxTransfer(Widget& w, std::vector<std::wstring> paths, bool copy, Widget* refreshSource = nullptr);
     void QueueBoxRecycle(Widget& w, std::wstring path);
     void QueueBoxReturnToDesktop(Widget& w, std::wstring path);
-    void QueueBoxReturnNamed(const std::wstring& folder, std::vector<std::wstring> names);
+    void QueueBoxReturnFolder(Widget& w);
     void QueueBoxRemoveManaged(Widget& w);
-    void MoveManagedItemsInstant(Widget& from, Widget& to, const std::vector<std::wstring>& names);
     void MigrateLegacyManagedBoxes();
-    void StopFileWorker();
     void StashManagedBoxesToDesktop();
     void RestoreStashedBoxesFromDesktop();
+    void StopFileWorker(bool cancelActive = false);
     void SetBoxCollapseMode(Widget& w, BoxCollapseMode mode, float initialEdgeRatio = -1.f);
     void SetBoxExpand(Widget& w, bool expanded, bool immediate = false);
     void CollapseSiblingDrawers(const Widget& active);
@@ -172,6 +174,8 @@ private:
     void EnsureBoxHoverWatch();
     void FlushBoxWatchDirty();
     void UpdateDrawerGameVisibility();
+    void RestoreConflictingEdgeDrawers();
+    BlockedEdges CurrentBlockedDrawerEdges() const;
     bool HandleFileBoxMouseMove(Widget& w, POINT screen);
     bool HandleFileBoxMouseLeave(Widget& w);
     bool HandleFileBoxWheel(Widget& w, WPARAM wp);
@@ -181,30 +185,26 @@ private:
     void ShowFileBoxMenu(Widget& w, POINT screenPt);
     void ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT screenPt);
     void PickBoxFolder(Widget& w);
-    void AddSystemIconsToBox(Widget& w, const std::vector<DesktopSystemIcon>& icons, bool hideDesktop);
+    void AddSystemIconsToBox(Widget& w, const std::vector<DesktopSystemIcon>& icons);
     void RemoveSystemIconFromBox(Widget& w, DesktopSystemIcon icon);
     void MoveSystemIconToBox(Widget& from, Widget& to, DesktopSystemIcon icon);
-    void ReleaseBoxSystemIcons(Widget& w);
-    bool HasOtherBoxHoldingHiddenSysIcon(const Widget* skip, DesktopSystemIcon icon) const;
-    void CollectVisibleDesktopSystemIcons(Widget& w);
     void ShowSystemIconPicker(Widget& w, POINT screenPt);
     void QueueEmptyRecycleBin(Widget& w);
-    void QueueDesktopRefresh();
+    void NotifyTransferSummary(const BoxTransferResult& res, bool isReturnOp);
 
     struct FileJob {
-        enum class Op { Load, Transfer, Recycle, ReturnSingle, ReturnNamed, ReturnAndRemove, EmptyRecycleBin, RefreshDesktop };
+        enum class Op { Load, Transfer, Recycle, ReturnSingle, ReturnFolder, ReturnAllManaged, ReturnAndRemove, EmptyRecycleBin };
         Op op = Op::Load;
         void* widget = nullptr;
         void* refreshSource = nullptr;
         unsigned gen = 0;
         std::wstring folder;
+        std::vector<std::wstring> folders;
         BoxSortMode sort = BoxSortMode::Name;
         UINT iconPx = 48;
         std::vector<std::wstring> paths;
-        std::vector<std::wstring> filterNames;
-        std::vector<BoxSystemIconEntry> systemIcons;
+        std::vector<DesktopSystemIcon> systemIcons;
         std::wstring singlePath;
-        std::wstring removeName;
         bool managed = false;
         bool copy = false;
         bool returnToDesktop = false;
@@ -268,6 +268,7 @@ private:
     std::atomic<bool> fileCancel_{false};
     std::thread fileWorker_;
     bool skipStashOnExit_ = false;
+    UINT boxHoverIntervalMs_ = 0;
     bool restackPosted_ = false;
     bool wasShowDesktop_ = false;
     int restackFollowupStage_ = 0;

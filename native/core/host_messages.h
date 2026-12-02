@@ -26,5 +26,7 @@ constexpr UINT WM_ATRIUM_SERVER_READY = WM_APP + 22; // settings server pipe is 
 constexpr UINT WM_ATRIUM_AGENT_DRAG_OVER = WM_APP + 23;
 constexpr UINT WM_ATRIUM_AGENT_DRAG_LEAVE = WM_APP + 24;
 constexpr UINT WM_ATRIUM_AGENT_DROP_FILES = WM_APP + 25;
+// Sent by the pipe thread: 1 = open Atrium Boxes storage folder, 2 = return all managed box files to Desktop.
+constexpr UINT WM_ATRIUM_FILEBOX_ACTION = WM_APP + 26;
 
 } // namespace atrium

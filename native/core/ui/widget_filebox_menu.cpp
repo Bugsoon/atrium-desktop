@@ -32,36 +32,6 @@ bool IsExecutableExtension(const std::wstring& path)
 
 } // namespace
 
-bool DesktopWidgets::HasOtherBoxHoldingHiddenSysIcon(const Widget* skip, DesktopSystemIcon icon) const
-{
-    for (const auto& candidate : widgets_) {
-        if (candidate.get() == skip || candidate->removing || candidate->kind != WidgetKind::FileBox)
-            continue;
-        for (const BoxSystemIconEntry& se : candidate->content.systemIcons) {
-            if (se.icon == icon && se.hidDesktop)
-                return true;
-        }
-    }
-    return false;
-}
-
-void DesktopWidgets::MoveManagedItemsInstant(Widget& from, Widget& to, const std::vector<std::wstring>& names)
-{
-    if (from.removing || to.removing || !from.content.managed || !to.content.managed || names.empty())
-        return;
-    bool changed = false;
-    if (&from != &to && RemoveManagedNames(from.content.managedItems, names))
-        changed = true;
-    if (AppendUniqueManagedNames(to.content.managedItems, names))
-        changed = true;
-    if (!changed)
-        return;
-    Save();
-    if (&from != &to)
-        RequestBoxLoad(from);
-    RequestBoxLoad(to);
-}
-
 void DesktopWidgets::QueueBoxSingleOp(Widget& w, FileJob::Op op, std::wstring path)
 {
     if (w.removing || path.empty())
@@ -71,7 +41,6 @@ void DesktopWidgets::QueueBoxSingleOp(Widget& w, FileJob::Op op, std::wstring pa
     FileJob job;
     job.op = op;
     job.widget = &w;
-    job.removeName = FileNameOfPath(path);
     job.singlePath = std::move(path);
     EnqueueFileJob(std::move(job));
 }
@@ -83,18 +52,62 @@ void DesktopWidgets::QueueBoxReturnToDesktop(Widget& w, std::wstring path)
     QueueBoxSingleOp(w, FileJob::Op::ReturnSingle, std::move(path));
 }
 
-void DesktopWidgets::QueueBoxReturnNamed(const std::wstring& folder, std::vector<std::wstring> names)
+void DesktopWidgets::QueueBoxReturnFolder(Widget& w)
 {
-    if (folder.empty() || names.empty())
+    if (w.removing || w.content.folder.empty())
         return;
-    const bool anyOtherUsingFolder = std::ranges::any_of(widgets_, [&](const auto& p) {
-        return !p->removing && p->kind == WidgetKind::FileBox && !p->content.folder.empty() && IsSamePath(p->content.folder, folder);
-    });
+    ++w.transferring;
+    EnsureBoxHoverWatch();
     FileJob job;
-    job.op = FileJob::Op::ReturnNamed;
-    job.folder = folder;
-    job.filterNames = std::move(names);
-    job.removeEmptyFolder = !anyOtherUsingFolder;
+    job.op = FileJob::Op::ReturnFolder;
+    job.widget = &w;
+    job.folder = w.content.folder;
+    job.removeEmptyFolder = false;
+    EnqueueFileJob(std::move(job));
+}
+
+void DesktopWidgets::OpenManagedBoxesFolder()
+{
+    const std::wstring root = AtriumBoxesRootDir();
+    if (root.empty())
+        return;
+    EnsureDirectoryTree(root);
+    LaunchRequest req;
+    req.target = root;
+    req.verb = L"open";
+    req.kind = LaunchTargetKind::Folder;
+    req.privilege = LaunchPrivilege::ShellDefault;
+    ShellLaunchAsync(std::move(req));
+}
+
+void DesktopWidgets::ReturnAllManagedBoxesToDesktop()
+{
+    std::vector<std::wstring> folders;
+    auto addUniqueFolder = [&](const std::wstring& dir) {
+        const std::wstring clean = NormalizeBoxFolderPath(dir);
+        if (clean.empty())
+            return;
+        if (std::ranges::none_of(folders, [&](const std::wstring& cur) { return IsSamePath(cur, clean); }))
+            folders.push_back(clean);
+    };
+
+    for (const auto& w : widgets_) {
+        if (!w->removing && w->kind == WidgetKind::FileBox && w->content.managed && !w->content.folder.empty())
+            addUniqueFolder(w->content.folder);
+    }
+    const std::wstring root = AtriumBoxesRootDir();
+    if (!root.empty()) {
+        for (const BoxFileEntry& e : EnumerateBoxFolder(root, BoxSortMode::Name)) {
+            if (e.isDir)
+                addUniqueFolder(e.fullPath);
+        }
+    }
+    if (folders.empty())
+        return;
+
+    FileJob job;
+    job.op = FileJob::Op::ReturnAllManaged;
+    job.folders = std::move(folders);
     EnqueueFileJob(std::move(job));
 }
 
@@ -110,143 +123,78 @@ void DesktopWidgets::QueueEmptyRecycleBin(Widget& w)
     EnqueueFileJob(std::move(job));
 }
 
-void DesktopWidgets::QueueDesktopRefresh()
-{
-    FileJob job;
-    job.op = FileJob::Op::RefreshDesktop;
-    EnqueueFileJob(std::move(job));
-}
-
-void DesktopWidgets::AddSystemIconsToBox(Widget& w, const std::vector<DesktopSystemIcon>& icons, bool hideDesktop)
+void DesktopWidgets::AddSystemIconsToBox(Widget& w, const std::vector<DesktopSystemIcon>& icons)
 {
     if (w.removing || w.kind != WidgetKind::FileBox || icons.empty())
         return;
     bool changed = false;
-    bool needRefresh = false;
     for (DesktopSystemIcon icon : icons) {
-        auto it = std::ranges::find_if(w.content.systemIcons, [&](const BoxSystemIconEntry& se) { return se.icon == icon; });
-        if (it != w.content.systemIcons.end()) {
-            if (hideDesktop && !it->hidDesktop && IsDesktopSystemIconVisibleOnDesktop(icon) && SetDesktopSystemIconHidden(icon, true)) {
-                it->hidDesktop = true;
-                changed = true;
-                needRefresh = true;
-            }
+        if (std::ranges::find(w.content.systemIcons, icon) != w.content.systemIcons.end())
             continue;
-        }
-        bool hid = false;
-        if (hideDesktop && IsDesktopSystemIconVisibleOnDesktop(icon) && SetDesktopSystemIconHidden(icon, true)) {
-            hid = true;
-            needRefresh = true;
-        }
-        w.content.systemIcons.push_back(BoxSystemIconEntry{icon, hid});
+        w.content.systemIcons.push_back(icon);
         changed = true;
     }
     if (changed) {
         Save();
         RequestBoxLoad(w);
     }
-    if (needRefresh)
-        QueueDesktopRefresh();
 }
 
 void DesktopWidgets::RemoveSystemIconFromBox(Widget& w, DesktopSystemIcon icon)
 {
     if (w.removing || w.kind != WidgetKind::FileBox)
         return;
-    auto it = std::ranges::find_if(w.content.systemIcons, [&](const BoxSystemIconEntry& se) { return se.icon == icon; });
-    if (it == w.content.systemIcons.end())
+    const size_t before = w.content.systemIcons.size();
+    std::erase(w.content.systemIcons, icon);
+    if (w.content.systemIcons.size() == before)
         return;
-    const bool wasHid = it->hidDesktop;
-    w.content.systemIcons.erase(it);
     Save();
     RequestBoxLoad(w);
-    if (wasHid && !HasOtherBoxHoldingHiddenSysIcon(&w, icon) && SetDesktopSystemIconHidden(icon, false))
-        QueueDesktopRefresh();
 }
 
 void DesktopWidgets::MoveSystemIconToBox(Widget& from, Widget& to, DesktopSystemIcon icon)
 {
     if (&from == &to || from.removing || to.removing || from.kind != WidgetKind::FileBox || to.kind != WidgetKind::FileBox)
         return;
-    auto it = std::ranges::find_if(from.content.systemIcons, [&](const BoxSystemIconEntry& se) { return se.icon == icon; });
-    if (it == from.content.systemIcons.end())
+    const size_t before = from.content.systemIcons.size();
+    std::erase(from.content.systemIcons, icon);
+    if (from.content.systemIcons.size() == before)
         return;
-    const bool carryHide = it->hidDesktop;
-    from.content.systemIcons.erase(it);
-    auto destIt = std::ranges::find_if(to.content.systemIcons, [&](const BoxSystemIconEntry& se) { return se.icon == icon; });
-    if (destIt != to.content.systemIcons.end())
-        destIt->hidDesktop = destIt->hidDesktop || carryHide;
-    else
-        to.content.systemIcons.push_back(BoxSystemIconEntry{icon, carryHide});
+    if (std::ranges::find(to.content.systemIcons, icon) == to.content.systemIcons.end())
+        to.content.systemIcons.push_back(icon);
     Save();
     RequestBoxLoad(from);
     RequestBoxLoad(to);
-}
-
-void DesktopWidgets::ReleaseBoxSystemIcons(Widget& w)
-{
-    if (w.content.systemIcons.empty())
-        return;
-    const std::vector<BoxSystemIconEntry> released = std::move(w.content.systemIcons);
-    w.content.systemIcons.clear();
-    bool needRefresh = false;
-    for (const BoxSystemIconEntry& se : released) {
-        if (se.hidDesktop && !HasOtherBoxHoldingHiddenSysIcon(&w, se.icon) && SetDesktopSystemIconHidden(se.icon, false))
-            needRefresh = true;
-    }
-    if (needRefresh)
-        QueueDesktopRefresh();
-}
-
-void DesktopWidgets::CollectVisibleDesktopSystemIcons(Widget& w)
-{
-    std::vector<DesktopSystemIcon> visible;
-    for (DesktopSystemIcon icon : AllDesktopSystemIcons()) {
-        if (IsDesktopSystemIconVisibleOnDesktop(icon))
-            visible.push_back(icon);
-    }
-    if (!visible.empty())
-        AddSystemIconsToBox(w, visible, true);
 }
 
 void DesktopWidgets::ShowSystemIconPicker(Widget& w, POINT screenPt)
 {
     if (!menu || w.removing || w.kind != WidgetKind::FileBox)
         return;
-    constexpr int kCollectAll = 100;
     const std::vector<DesktopSystemIcon>& all = AllDesktopSystemIcons();
     std::vector<MenuEntry> entries;
     entries.push_back({Tr(L"System icons…"), 0, false, false, true});
     entries.push_back({});
-    bool anyVisibleOnDesktop = false;
     for (size_t i = 0; i < all.size(); ++i) {
         const DesktopSystemIcon icon = all[i];
-        if (IsDesktopSystemIconVisibleOnDesktop(icon))
-            anyVisibleOnDesktop = true;
-        const bool inBox = std::ranges::any_of(w.content.systemIcons, [&](const BoxSystemIconEntry& se) { return se.icon == icon; });
+        const bool inBox = std::ranges::find(w.content.systemIcons, icon) != w.content.systemIcons.end();
         entries.push_back({DesktopSystemIconDisplayName(icon), int(i) + 1, inBox});
     }
-    entries.push_back({});
-    entries.push_back({Tr(L"Collect desktop system icons"), kCollectAll, false, !anyVisibleOnDesktop});
 
     Widget* target = &w;
     menu->Open(std::move(entries), screenPt, MenuPlace::Below, [this, target](int cmd) {
         if (!Has(target) || target->removing)
             return;
-        if (cmd == kCollectAll) {
-            CollectVisibleDesktopSystemIcons(*target);
-            return;
-        }
         const std::vector<DesktopSystemIcon>& list = AllDesktopSystemIcons();
         const size_t idx = size_t(cmd - 1);
         if (idx >= list.size())
             return;
         const DesktopSystemIcon icon = list[idx];
-        const bool inBox = std::ranges::any_of(target->content.systemIcons, [&](const BoxSystemIconEntry& se) { return se.icon == icon; });
+        const bool inBox = std::ranges::find(target->content.systemIcons, icon) != target->content.systemIcons.end();
         if (inBox)
             RemoveSystemIconFromBox(*target, icon);
         else
-            AddSystemIconsToBox(*target, {icon}, true);
+            AddSystemIconsToBox(*target, {icon});
     });
 }
 
@@ -266,13 +214,6 @@ void DesktopWidgets::ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT scre
     }
 
     if (it.isSystemIcon) {
-        bool hidDesktop = false;
-        for (const BoxSystemIconEntry& se : w.content.systemIcons) {
-            if (se.icon == it.systemIcon) {
-                hidDesktop = se.hidDesktop;
-                break;
-            }
-        }
         std::vector<MenuEntry> entries;
         entries.push_back({it.displayName, 0, false, false, true});
         entries.push_back({});
@@ -280,7 +221,7 @@ void DesktopWidgets::ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT scre
         if (it.systemIcon == DesktopSystemIcon::RecycleBin)
             entries.push_back({Tr(L"Empty Recycle Bin"), kEmptyBin, false, IsRecycleBinEmpty()});
         entries.push_back({});
-        entries.push_back({hidDesktop ? Tr(L"Return to Desktop") : Tr(L"Remove from Box"), kReturnDesktop});
+        entries.push_back({Tr(L"Remove from Box"), kReturnDesktop});
         for (size_t i = 0; i < otherBoxes.size() && i < 16; ++i) {
             const std::wstring& t = otherBoxes[i]->content.title.empty() ? Tr(L"File Box") : otherBoxes[i]->content.title;
             entries.push_back({TrFormat(L"Move to \"%s\"", t.c_str()), kMoveBase + int(i)});
@@ -381,14 +322,8 @@ void DesktopWidgets::ShowFileBoxItemMenu(Widget& w, size_t itemIndex, POINT scre
         }
         if (cmd >= kMoveBase) {
             const size_t idx = size_t(cmd - kMoveBase);
-            if (idx < otherBoxes.size() && Has(otherBoxes[idx]) && !otherBoxes[idx]->removing) {
-                if (target->content.managed && otherBoxes[idx]->content.managed &&
-                    IsSamePath(target->content.folder, otherBoxes[idx]->content.folder)) {
-                    MoveManagedItemsInstant(*target, *otherBoxes[idx], {itemName});
-                } else {
-                    QueueBoxTransfer(*otherBoxes[idx], {fullPath}, false, target);
-                }
-            }
+            if (idx < otherBoxes.size() && Has(otherBoxes[idx]) && !otherBoxes[idx]->removing)
+                QueueBoxTransfer(*otherBoxes[idx], {fullPath}, false, target);
         }
     });
 }
@@ -423,6 +358,9 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
         kChooseFolder,
         kSystemIcons,
         kOpenFolder,
+        kOpenStorageRoot,
+        kReturnBoxFiles,
+        kReturnAllManaged,
         kRefresh,
         kSortName,
         kSortModified,
@@ -441,8 +379,9 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
         entries.push_back({Tr(L"Always expanded"), kModeNone, cm == BoxCollapseMode::None});
         entries.push_back({Tr(L"Auto-collapse header"), kModeRollup, cm == BoxCollapseMode::Rollup});
         const bool bottomAllowed = CanDockAtBottomEdge(DrawerWorkArea(), Scale(), CurrentBottomDockAvoidance());
+        const BlockedEdges blocked = CurrentBlockedDrawerEdges();
         const AdjacentEdges adj = DetectAdjacentEdges(VisualCol(w.col, w.size), w.row, WidgetCols(w.size), WidgetRows(w.size), Cols(), Rows(),
-                                                      barEdge_, barVisible_, bottomAllowed);
+                                                      barEdge_, barVisible_, bottomAllowed, blocked);
         if (adj.top)
             entries.push_back({Tr(L"Hide at Top Edge"), kModeEdgeTop});
         if (adj.bottom)
@@ -463,8 +402,12 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
 
     entries.push_back({Tr(L"Choose folder…"), kChooseFolder});
     entries.push_back({Tr(L"System icons…"), kSystemIcons});
-    entries.push_back({w.content.managed ? Tr(L"Open Shared Storage Folder") : Tr(L"Open Folder"), kOpenFolder, false,
-                       !w.content.managed && w.content.folder.empty()});
+    entries.push_back({Tr(L"Open Folder"), kOpenFolder, false, !w.content.managed && w.content.folder.empty()});
+    if (w.content.managed) {
+        entries.push_back({Tr(L"Open Storage Folder"), kOpenStorageRoot});
+        entries.push_back({Tr(L"Return Box Files to Desktop"), kReturnBoxFiles});
+        entries.push_back({Tr(L"Return All Boxes to Desktop"), kReturnAllManaged});
+    }
     entries.push_back({Tr(L"Refresh"), kRefresh});
     entries.push_back({Tr(L"Sort by Name"), kSortName, w.content.sortMode == BoxSortMode::Name});
     entries.push_back({Tr(L"Sort by Date Modified"), kSortModified, w.content.sortMode == BoxSortMode::Modified});
@@ -523,9 +466,10 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
         case kSystemIcons: ShowSystemIconPicker(wd, screenPt); break;
         case kOpenFolder: {
             if (wd.content.managed) {
-                const std::wstring root = AtriumBoxesRootDir();
-                if (!root.empty() && !IsSamePath(wd.content.folder, root))
-                    wd.content.folder = root;
+                if (wd.content.folder.empty())
+                    wd.content.folder = EnsureManagedBoxDir(wd.content.title);
+                else
+                    EnsureDirectoryTree(wd.content.folder);
                 StartBoxWatch(wd);
             }
             if (wd.content.folder.empty())
@@ -538,6 +482,9 @@ void DesktopWidgets::ShowFileBoxMenu(Widget& w, POINT screenPt)
             ShellLaunchAsync(std::move(req));
             break;
         }
+        case kOpenStorageRoot: OpenManagedBoxesFolder(); break;
+        case kReturnBoxFiles: QueueBoxReturnFolder(wd); break;
+        case kReturnAllManaged: ReturnAllManagedBoxesToDesktop(); break;
         case kRefresh: RequestBoxLoad(wd); break;
         case kSortName:
         case kSortModified:
@@ -578,16 +525,28 @@ void DesktopWidgets::PickBoxFolder(Widget& w)
         return;
     const bool wasManaged = w.content.managed;
     const std::wstring oldFolder = w.content.folder;
-    std::vector<std::wstring> oldManaged = std::move(w.content.managedItems);
-    w.content.managedItems.clear();
+    if (wasManaged && !oldFolder.empty() && IsSubPathOrEqual(picked, oldFolder)) {
+        if (onNotice)
+            onNotice(Tr(L"File Box"), Tr(L"Cannot select a folder inside the box's own storage directory."));
+        return;
+    }
     w.content.folder = picked;
     w.content.managed = false;
     if (w.content.title.empty() || w.content.title == Tr(L"File Box"))
         w.content.title = FileNameOfPath(picked);
     w.content.scroll = 0.f;
     InitFileBox(w, true);
-    if (wasManaged && !oldManaged.empty())
-        QueueBoxReturnNamed(oldFolder, std::move(oldManaged));
+    if (wasManaged && !oldFolder.empty() && !IsSamePath(oldFolder, picked)) {
+        const bool anyOtherUsingOld = std::ranges::any_of(widgets_, [&](const auto& p) {
+            return p.get() != &w && !p->removing && p->kind == WidgetKind::FileBox && !p->content.folder.empty() &&
+                   IsSamePath(p->content.folder, oldFolder);
+        });
+        FileJob job;
+        job.op = FileJob::Op::ReturnFolder;
+        job.folder = oldFolder;
+        job.removeEmptyFolder = !anyOtherUsingOld;
+        EnqueueFileJob(std::move(job));
+    }
     if (IsEdgeDrawer(w))
         LayoutEdgeDrawers(false);
     Save();

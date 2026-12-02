@@ -149,6 +149,10 @@ void MakeExtras(HINSTANCE instance)
 void BindNoteAndWidgetCallbacks()
 {
     g_app.widgets->onStatusRequest = UpdateStatus;
+    g_app.widgets->onNotice = [](const std::wstring& title, const std::wstring& body) {
+        if (g_app.notes)
+            g_app.notes->Post(Notice{.source = L"atrium", .app = L"Atrium", .title = title, .body = body});
+    };
     g_app.widgets->menu = g_app.menu.get();
     g_app.widgets->onAddWidgets = [] { OpenSettings(L"widgets"); };
     g_app.widgets->onCalendar = [] {

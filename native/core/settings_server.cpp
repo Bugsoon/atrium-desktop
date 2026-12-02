@@ -304,6 +304,14 @@ std::string SettingsServer::Handle(const std::string& request)
         SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added);
         return added ? Reply(L"ok") : Reply(L"error", L"no room for another widget");
     }
+    if (op == L"open-filebox-storage" || op == L"return-filebox-files") {
+        if (!host_)
+            return Reply(L"error", L"core host unavailable");
+        const WPARAM action = (op == L"open-filebox-storage") ? 1 : 2;
+        DWORD_PTR handled = 0;
+        SendMessageTimeoutW(host_, WM_ATRIUM_FILEBOX_ACTION, action, 0, SMTO_ABORTIFHUNG, 3000, &handled);
+        return handled ? Reply(L"ok") : Reply(L"error", L"widgets unavailable");
+    }
 
     std::lock_guard t(txn_);
     Settings saved, current;

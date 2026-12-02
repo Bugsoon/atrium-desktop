@@ -504,9 +504,10 @@ bool TestStashAndRestoreDesktop()
     std::error_code ec;
     std::filesystem::remove(desktop / L"DeletedWhileClosed.txt", ec);
 
-    const BoxTransferResult restore1 = RestoreBoxFilesFromDesktop(box1.wstring(), stash1.items, desktop.wstring());
-    const BoxTransferResult restore2 = RestoreBoxFilesFromDesktop(box2.wstring(), stash2.items, desktop.wstring());
-    if (!Require(restore1.succeeded == 2 && restore1.failed == 0 && restore2.succeeded == 1 && restore2.failed == 0,
+    const BoxRestoreResult restore1 = RestoreBoxFilesFromDesktop(box1.wstring(), stash1.items, desktop.wstring());
+    const BoxRestoreResult restore2 = RestoreBoxFilesFromDesktop(box2.wstring(), stash2.items, desktop.wstring());
+    if (!Require(restore1.succeeded == 2 && restore1.failed == 0 && restore1.remainingItems.empty() && restore2.succeeded == 1 &&
+                     restore2.failed == 0 && restore2.remainingItems.empty(),
                  "restore moves surviving stashed items back and skips deleted ones") ||
         !Require(std::filesystem::exists(box1 / L"README.md") && std::filesystem::exists(box1 / L"Docs\\Plan.txt") &&
                      std::filesystem::exists(box2 / L"README.md") && !std::filesystem::exists(desktop / L"README (2).md") &&
@@ -661,10 +662,151 @@ bool TestFlatPoolAndSafeDirCleanup()
                  "StashNamedFilesToDesktop moves only owned item and auto-renames desktop conflict")) {
         return false;
     }
-    const BoxTransferResult restoreA = RestoreBoxFilesFromDesktop(pool.wstring(), stashA.items, desktop.wstring());
-    return Require(restoreA.succeeded == 1 && std::filesystem::exists(pool / L"Shared.txt") && !std::filesystem::exists(desktop / L"Shared (2).txt") &&
-                       std::filesystem::exists(desktop / L"Shared.txt"),
+    const BoxRestoreResult restoreA = RestoreBoxFilesFromDesktop(pool.wstring(), stashA.items, desktop.wstring());
+    return Require(restoreA.succeeded == 1 && restoreA.remainingItems.empty() && std::filesystem::exists(pool / L"Shared.txt") &&
+                       !std::filesystem::exists(desktop / L"Shared (2).txt") && std::filesystem::exists(desktop / L"Shared.txt"),
                    "RestoreBoxFilesFromDesktop restores box file without clobbering desktop file");
+}
+
+bool TestLockedFilesAtomicCrossMoveAndCaseConflict()
+{
+    TempDirGuard tmp(L"atrium_filebox_safety_test");
+    const std::filesystem::path srcDir = tmp.root / L"Src";
+    const std::filesystem::path dstDir = tmp.root / L"Dst";
+    EnsureDirectoryTree(srcDir.wstring());
+    EnsureDirectoryTree(dstDir.wstring());
+
+    // 1. Case-insensitive duplicate naming (Report.pdf vs report.pdf).
+    WriteSampleFile(dstDir / L"Report.pdf", "existing-upper");
+    WriteSampleFile(srcDir / L"report.pdf", "incoming-lower");
+    const BoxTransferResult caseMove = TransferFilesToFolder({(srcDir / L"report.pdf").wstring()}, dstDir.wstring(), false);
+    if (!Require(caseMove.succeeded == 1 && caseMove.failed == 0 && std::filesystem::exists(dstDir / L"Report.pdf") &&
+                     std::filesystem::exists(dstDir / L"report (2).pdf"),
+                 "case-insensitive collision generates numbered filename without overwriting")) {
+        return false;
+    }
+
+    // 2. Locked file stays untouched while unlocked sibling in same batch still succeeds.
+    const std::filesystem::path lockedFile = srcDir / L"Locked.docx";
+    const std::filesystem::path freeFile = srcDir / L"Free.txt";
+    WriteSampleFile(lockedFile, "locked-content");
+    WriteSampleFile(freeFile, "free-content");
+    HANDLE lockHandle = CreateFileW(lockedFile.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!Require(lockHandle != INVALID_HANDLE_VALUE, "acquire exclusive handle on test file"))
+        return false;
+
+    const BoxTransferResult mixedRes = TransferFilesToFolder({lockedFile.wstring(), freeFile.wstring()}, dstDir.wstring(), false);
+    CloseHandle(lockHandle);
+    if (!Require(mixedRes.succeeded == 1 && mixedRes.failed == 1 && mixedRes.lockedFailed == 1 && mixedRes.destPaths.size() == 1 &&
+                     std::filesystem::exists(lockedFile) && !std::filesystem::exists(dstDir / L"Locked.docx") && !std::filesystem::exists(freeFile) &&
+                     std::filesystem::exists(dstDir / L"Free.txt"),
+                 "locked file fails safely without losing sibling transfer tracking")) {
+        return false;
+    }
+
+    // 3. SafeAtomicCrossVolumeMoveFile moves cleanly, refuses overwrite, and leaves no .atrium-tmp files.
+    const std::filesystem::path atomicSrc = srcDir / L"Atomic.bin";
+    const std::filesystem::path atomicDst = dstDir / L"Atomic.bin";
+    WriteSampleFile(atomicSrc, "atomic-payload-12345");
+    DWORD err = ERROR_SUCCESS;
+    if (!Require(SafeAtomicCrossVolumeMoveFile(atomicSrc.wstring(), atomicDst.wstring(), nullptr, &err) && err == ERROR_SUCCESS &&
+                     !std::filesystem::exists(atomicSrc) && std::filesystem::exists(atomicDst),
+                 "SafeAtomicCrossVolumeMoveFile copies via temp, verifies, renames, and deletes source")) {
+        return false;
+    }
+    WriteSampleFile(atomicSrc, "second-payload");
+    if (!Require(!SafeAtomicCrossVolumeMoveFile(atomicSrc.wstring(), atomicDst.wstring(), nullptr, &err) && err == ERROR_ALREADY_EXISTS &&
+                     std::filesystem::exists(atomicSrc),
+                 "SafeAtomicCrossVolumeMoveFile refuses to overwrite existing destination")) {
+        return false;
+    }
+
+    // 3b. Read-only file crosses SafeAtomicCrossVolumeMoveFile cleanly, preserves FILE_ATTRIBUTE_READONLY, and leaves no temp files.
+    const std::filesystem::path roSrc = srcDir / L"ReadOnly.txt";
+    const std::filesystem::path roDst = dstDir / L"ReadOnly.txt";
+    WriteSampleFile(roSrc, "readonly-payload");
+    SetFileAttributesW(roSrc.c_str(), FILE_ATTRIBUTE_READONLY);
+    if (!Require(SafeAtomicCrossVolumeMoveFile(roSrc.wstring(), roDst.wstring(), nullptr, &err) && err == ERROR_SUCCESS &&
+                     !std::filesystem::exists(roSrc) && std::filesystem::exists(roDst) &&
+                     (GetFileAttributesW(roDst.c_str()) & FILE_ATTRIBUTE_READONLY) != 0,
+                 "SafeAtomicCrossVolumeMoveFile moves read-only file and preserves read-only attribute")) {
+        SetFileAttributesW(roSrc.c_str(), FILE_ATTRIBUTE_NORMAL);
+        SetFileAttributesW(roDst.c_str(), FILE_ATTRIBUTE_NORMAL);
+        return false;
+    }
+    SetFileAttributesW(roDst.c_str(), FILE_ATTRIBUTE_NORMAL);
+
+    for (const auto& entry : std::filesystem::directory_iterator(dstDir)) {
+        if (!Require(!entry.path().filename().wstring().starts_with(L".atrium-tmp-"), "no stray .atrium-tmp files left behind"))
+            return false;
+    }
+
+    // 3c. Hidden user files in a managed box are still returned/stashed to Desktop (never stranded).
+    const std::filesystem::path hidBox = tmp.root / L"HiddenBox";
+    const std::filesystem::path hidDesk = tmp.root / L"HiddenDesk";
+    EnsureDirectoryTree(hidBox.wstring());
+    EnsureDirectoryTree(hidDesk.wstring());
+    WriteSampleFile(hidBox / L"secret.env", "token=1");
+    SetFileAttributesW((hidBox / L"secret.env").c_str(), FILE_ATTRIBUTE_HIDDEN);
+    WriteSampleFile(hidBox / L"desktop.ini", "meta");
+    SetFileAttributesW((hidBox / L"desktop.ini").c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    const BoxTransferResult hidRet = ReturnFolderFilesToDesktop(hidBox.wstring(), hidDesk.wstring(), true);
+    if (!Require(hidRet.succeeded == 1 && hidRet.failed == 0 && std::filesystem::exists(hidDesk / L"secret.env") &&
+                     !std::filesystem::exists(hidDesk / L"desktop.ini") && !std::filesystem::exists(hidBox),
+                 "ReturnFolderFilesToDesktop returns hidden user files while skipping desktop.ini and removing empty box dir")) {
+        return false;
+    }
+
+    // 3d. OneDrive sync-domain alignment keeps Atrium Boxes inside the same sync domain as Desktop.
+    const std::vector<std::wstring> syncRoots = {L"C:\\Users\\Alice\\OneDrive"};
+    if (!Require(ResolveManagedBoxesRoot(L"C:\\Users\\Alice\\OneDrive\\Desktop", L"C:\\Users\\Alice\\Documents", syncRoots) ==
+                     L"C:\\Users\\Alice\\OneDrive\\Atrium Boxes",
+                 "OneDrive Desktop with local Documents keeps Atrium Boxes inside OneDrive") ||
+        !Require(ResolveManagedBoxesRoot(L"C:\\Users\\Alice\\Desktop", L"C:\\Users\\Alice\\OneDrive\\Documents", syncRoots) ==
+                     L"C:\\Users\\Alice\\Atrium Boxes",
+                 "local Desktop with OneDrive Documents keeps Atrium Boxes local alongside Desktop") ||
+        !Require(ResolveManagedBoxesRoot(L"C:\\Users\\Alice\\OneDrive\\Desktop", L"C:\\Users\\Alice\\OneDrive\\Documents", syncRoots) ==
+                     L"C:\\Users\\Alice\\OneDrive\\Documents\\Atrium Boxes",
+                 "Desktop and Documents both inside OneDrive keep Atrium Boxes under OneDrive Documents")) {
+        return false;
+    }
+
+    // 4. RestoreBoxFilesFromDesktop retains failed locked items in remainingItems.
+    const std::filesystem::path stashDesk = tmp.root / L"StashDesk";
+    const std::filesystem::path stashBox = tmp.root / L"StashBox";
+    EnsureDirectoryTree(stashDesk.wstring());
+    EnsureDirectoryTree(stashBox.wstring());
+    const std::filesystem::path busyDesktopFile = stashDesk / L"Busy.txt";
+    WriteSampleFile(busyDesktopFile, "busy");
+    HANDLE busyHandle = CreateFileW(busyDesktopFile.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!Require(busyHandle != INVALID_HANDLE_VALUE, "lock stashed desktop file for restore check"))
+        return false;
+    const BoxRestoreResult failedRestore =
+        RestoreBoxFilesFromDesktop(stashBox.wstring(), {StashedBoxItem{L"Busy.txt", L"Busy.txt"}}, stashDesk.wstring());
+    CloseHandle(busyHandle);
+    return Require(failedRestore.succeeded == 0 && failedRestore.failed == 1 && failedRestore.remainingItems.size() == 1 &&
+                       failedRestore.remainingItems[0].desktopName == L"Busy.txt",
+                   "RestoreBoxFilesFromDesktop keeps locked items in remainingItems for retry");
+}
+
+bool TestMultiMonitorAndStageSideAvoidance()
+{
+    const RECT primary{0, 0, 1920, 1080};
+    const RECT rightMonitor{1920, 0, 3840, 1080};
+    const RECT topMonitor{0, -1080, 1920, 0};
+
+    const BlockedEdges primaryBlocked = DetectInteriorMonitorEdges(primary, {primary, rightMonitor, topMonitor});
+    if (!Require(!primaryBlocked.left && primaryBlocked.right && primaryBlocked.top && !primaryBlocked.bottom,
+                 "DetectInteriorMonitorEdges marks shared right and top monitor edges")) {
+        return false;
+    }
+
+    BlockedEdges stageLeftBlocked;
+    stageLeftBlocked.left = true;
+    const auto blockedLeftSnap = DetectEdgeSnap(POINT{4, 400}, RECT{0, 300, 344, 464}, primary, 1.f, BarEdge::Bottom, true, {}, stageLeftBlocked);
+    const AdjacentEdges blockedLeftAdj = DetectAdjacentEdges(0, 1, 2, 1, 10, 6, BarEdge::Bottom, true, true, stageLeftBlocked);
+    return Require(!blockedLeftSnap.has_value(), "DetectEdgeSnap skips edge blocked by Stage Manager or adjacent monitor") &&
+           Require(!blockedLeftAdj.left, "DetectAdjacentEdges disables menu option for blocked edge");
 }
 
 bool TestWindowRegionCoverage()
@@ -740,6 +882,7 @@ int main()
 {
     const bool ok = TestModeParsers() && TestRollupGeometry() && TestEdgeDrawerAutoAlignAndShrink() && TestSnapDetachAndGrid() &&
                     TestFilesystemOperations() && TestFileBoxWatch() && TestDesktopExposureCheck() && TestStashAndRestoreDesktop() &&
-                    TestBottomEdgeAndDockAvoidance() && TestFlatPoolAndSafeDirCleanup() && TestWindowRegionCoverage();
+                    TestBottomEdgeAndDockAvoidance() && TestFlatPoolAndSafeDirCleanup() && TestLockedFilesAtomicCrossMoveAndCaseConflict() &&
+                    TestMultiMonitorAndStageSideAvoidance() && TestWindowRegionCoverage();
     return ok ? 0 : 1;
 }

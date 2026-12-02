@@ -215,6 +215,21 @@ LRESULT HandleAddWidgetMessage(WPARAM w, LPARAM l)
     return valid && g_app.widgetsOn && g_app.widgets->Add(WidgetKind(w), WidgetSize(l)) ? 1 : 0;
 }
 
+LRESULT HandleFileBoxActionMessage(WPARAM w)
+{
+    if (!g_app.widgets)
+        return 0;
+    if (w == 1) {
+        g_app.widgets->OpenManagedBoxesFolder();
+        return 1;
+    }
+    if (w == 2) {
+        g_app.widgets->ReturnAllManagedBoxesToDesktop();
+        return 1;
+    }
+    return 0;
+}
+
 void HandleCatalogMessage(bool listChanged)
 {
     if (listChanged && g_app.tasks)
@@ -494,6 +509,7 @@ bool HandleUiAndStatusMessage(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT& resul
     case WM_ATRIUM_AGENT_DRAG_OVER: HandleAgentDragOverMessage(w); return true;
     case WM_ATRIUM_AGENT_DRAG_LEAVE: HandleAgentDragLeaveMessage(w); return true;
     case WM_ATRIUM_AGENT_DROP_FILES: HandleAgentDropFilesMessage(l); return true;
+    case WM_ATRIUM_FILEBOX_ACTION: result = HandleFileBoxActionMessage(w); return true;
     default: return false;
     }
 }

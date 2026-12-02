@@ -1,4 +1,4 @@
-// Desktop virtual system icon metadata, Shell data extraction, and per-user visibility toggling.
+// Desktop virtual system icon metadata, Shell data extraction, and pure Shell CLSID shortcuts.
 #pragma once
 
 #include "icon_image.h"
@@ -16,11 +16,6 @@ namespace atrium {
 
 enum class DesktopSystemIcon { ThisPc, RecycleBin, ControlPanel, Network, UserFiles };
 
-struct BoxSystemIconEntry {
-    DesktopSystemIcon icon = DesktopSystemIcon::ThisPc;
-    bool hidDesktop = false;
-};
-
 const std::vector<DesktopSystemIcon>& AllDesktopSystemIcons();
 const wchar_t* DesktopSystemIconId(DesktopSystemIcon icon);
 std::optional<DesktopSystemIcon> ParseDesktopSystemIconId(std::wstring_view id);
@@ -35,10 +30,7 @@ std::wstring DesktopSystemIconDisplayName(DesktopSystemIcon icon);
 bool LoadDesktopSystemIconImage(DesktopSystemIcon icon, int sizePx, IconImage& out);
 uint64_t RecycleBinIconStamp();
 bool IsRecycleBinEmpty();
-
-bool IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon icon, std::wstring_view regSubKeyOverride = {});
-bool SetDesktopSystemIconHidden(DesktopSystemIcon icon, bool hidden, std::wstring_view regSubKeyOverride = {});
-void RefreshDesktopShellView();
+void NotifyDesktopIconsUpdated();
 
 std::vector<DesktopSystemIcon> ExtractDesktopSystemIconsFromDataObject(IDataObject* data);
 void LaunchDesktopSystemIcon(DesktopSystemIcon icon);

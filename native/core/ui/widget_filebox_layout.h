@@ -450,13 +450,54 @@ inline RECT EdgeKeepOpenRect(BoxCollapseMode edge, RECT openHostPx, RECT workPx)
     }
 }
 
+struct BlockedEdges {
+    bool left = false;
+    bool right = false;
+    bool top = false;
+    bool bottom = false;
+    bool IsBlocked(BoxCollapseMode edge) const
+    {
+        switch (edge) {
+        case BoxCollapseMode::EdgeLeft: return left;
+        case BoxCollapseMode::EdgeRight: return right;
+        case BoxCollapseMode::EdgeTop: return top;
+        case BoxCollapseMode::EdgeBottom: return bottom;
+        default: return false;
+        }
+    }
+};
+
+inline BlockedEdges DetectInteriorMonitorEdges(RECT monitorPx, const std::vector<RECT>& allMonitors)
+{
+    BlockedEdges b;
+    for (const RECT& other : allMonitors) {
+        if (EqualRect(&other, &monitorPx))
+            continue;
+        const bool yOverlap = std::min(monitorPx.bottom, other.bottom) > std::max(monitorPx.top, other.top);
+        const bool xOverlap = std::min(monitorPx.right, other.right) > std::max(monitorPx.left, other.left);
+        if (yOverlap) {
+            if (std::abs(other.right - monitorPx.left) <= 2)
+                b.left = true;
+            if (std::abs(other.left - monitorPx.right) <= 2)
+                b.right = true;
+        }
+        if (xOverlap) {
+            if (std::abs(other.bottom - monitorPx.top) <= 2)
+                b.top = true;
+            if (std::abs(other.top - monitorPx.bottom) <= 2)
+                b.bottom = true;
+        }
+    }
+    return b;
+}
+
 inline std::optional<BoxCollapseMode> DetectEdgeSnap(POINT cursorPx, RECT draggedPx, RECT workPx, float scale, BarEdge barEdge, bool hasBar,
-                                                     const BottomDockAvoidance& dock = {})
+                                                     const BottomDockAvoidance& dock = {}, const BlockedEdges& blocked = {})
 {
     const long thresh = long(std::lround(kBoxSnapThresholdDip * scale));
-    const bool skipLeft = hasBar && barEdge == BarEdge::Left;
-    const bool skipRight = hasBar && barEdge == BarEdge::Right;
-    const bool skipTop = hasBar && barEdge == BarEdge::Top;
+    const bool skipLeft = blocked.left || (hasBar && barEdge == BarEdge::Left);
+    const bool skipRight = blocked.right || (hasBar && barEdge == BarEdge::Right);
+    const bool skipTop = blocked.top || (hasBar && barEdge == BarEdge::Top);
 
     if (!skipLeft && (cursorPx.x <= workPx.left + thresh || draggedPx.left <= workPx.left + thresh))
         return BoxCollapseMode::EdgeLeft;
@@ -465,7 +506,7 @@ inline std::optional<BoxCollapseMode> DetectEdgeSnap(POINT cursorPx, RECT dragge
     if (!skipTop && (cursorPx.y <= workPx.top + thresh || draggedPx.top <= workPx.top + thresh))
         return BoxCollapseMode::EdgeTop;
 
-    const bool nearBottom = cursorPx.y >= workPx.bottom - thresh || draggedPx.bottom >= workPx.bottom - thresh;
+    const bool nearBottom = !blocked.bottom && (cursorPx.y >= workPx.bottom - thresh || draggedPx.bottom >= workPx.bottom - thresh);
     if (nearBottom) {
         if (dock.hasBottomBar) {
             const BottomFreeSpans spans = ComputeBottomFreeSpans(workPx, scale, dock);
@@ -492,13 +533,13 @@ struct AdjacentEdges {
 };
 
 inline AdjacentEdges DetectAdjacentEdges(int visualCol, int row, int widgetCols, int widgetRows, int gridCols, int gridRows, BarEdge barEdge, bool hasBar,
-                                         bool bottomAllowed = true)
+                                         bool bottomAllowed = true, const BlockedEdges& blocked = {})
 {
     AdjacentEdges e;
-    e.left = visualCol <= 0 && !(hasBar && barEdge == BarEdge::Left);
-    e.right = (visualCol + widgetCols >= gridCols) && !(hasBar && barEdge == BarEdge::Right);
-    e.top = row <= 0 && !(hasBar && barEdge == BarEdge::Top);
-    e.bottom = (row + widgetRows >= gridRows) && bottomAllowed;
+    e.left = visualCol <= 0 && !blocked.left && !(hasBar && barEdge == BarEdge::Left);
+    e.right = (visualCol + widgetCols >= gridCols) && !blocked.right && !(hasBar && barEdge == BarEdge::Right);
+    e.top = row <= 0 && !blocked.top && !(hasBar && barEdge == BarEdge::Top);
+    e.bottom = (row + widgetRows >= gridRows) && !blocked.bottom && bottomAllowed;
     return e;
 }
 

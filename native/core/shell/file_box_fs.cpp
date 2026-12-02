@@ -83,12 +83,14 @@ struct ScopedComApt {
     }
 };
 
-winrt::com_ptr<IFileOperation> CreateShellFileOperation()
+winrt::com_ptr<IFileOperation> CreateShellFileOperation(bool forRecycle = false)
 {
     winrt::com_ptr<IFileOperation> op;
     if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(op.put()))))
         return {};
-    if (FAILED(op->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOF_SILENT)))
+    const DWORD flags = forRecycle ? (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_RECYCLEONDELETE)
+                                   : (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOF_SILENT | FOF_RENAMEONCOLLISION);
+    if (FAILED(op->SetOperationFlags(flags)))
         return {};
     return op;
 }
@@ -139,7 +141,63 @@ std::wstring KnownFolderString(const KNOWNFOLDERID& id)
     return out;
 }
 
-std::wstring PublicDesktopDir() { return KnownFolderString(FOLDERID_PublicDesktop); }
+bool IsSharingLockError(DWORD err) { return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION; }
+
+bool IsAccessDeniedError(DWORD err) { return err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD; }
+
+bool CanDeletePath(const std::wstring& path, DWORD& outError)
+{
+    outError = ERROR_SUCCESS;
+    HANDLE h = CreateFileW(path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return true;
+    }
+    outError = GetLastError();
+    return false;
+}
+
+DWORD CALLBACK AtomicCopyProgress(LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID data)
+{
+    const auto* cancel = static_cast<const std::atomic<bool>*>(data);
+    return (cancel && cancel->load(std::memory_order_relaxed)) ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+}
+
+bool VerifyAndFlushFile(const std::wstring& path, uint64_t expectedBytes, DWORD& outError)
+{
+    outError = ERROR_SUCCESS;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        outError = GetLastError();
+        return false;
+    }
+    LARGE_INTEGER actualSize{};
+    const bool sizeOk = GetFileSizeEx(h, &actualSize) != FALSE && uint64_t(actualSize.QuadPart) == expectedBytes;
+    const bool flushOk = sizeOk && FlushFileBuffers(h) != FALSE;
+    if (!flushOk)
+        outError = sizeOk ? GetLastError() : ERROR_INVALID_DATA;
+    CloseHandle(h);
+    return flushOk;
+}
+
+bool DeleteSourceFileSafe(const std::wstring& src, DWORD origAttrs, DWORD& outError)
+{
+    outError = ERROR_SUCCESS;
+    if (DeleteFileW(src.c_str()) != FALSE)
+        return true;
+    outError = GetLastError();
+    if (IsAccessDeniedError(outError) && (origAttrs & FILE_ATTRIBUTE_READONLY) != 0) {
+        const DWORD cleared = origAttrs & ~FILE_ATTRIBUTE_READONLY;
+        if (SetFileAttributesW(src.c_str(), cleared != 0 ? cleared : FILE_ATTRIBUTE_NORMAL) != FALSE) {
+            if (DeleteFileW(src.c_str()) != FALSE)
+                return true;
+            outError = GetLastError();
+            SetFileAttributesW(src.c_str(), origAttrs);
+        }
+    }
+    return false;
+}
 
 void NotifyShellMoved(const std::wstring& src, const std::wstring& targetPath, bool isDir)
 {
@@ -172,24 +230,36 @@ void NotifyShellDirsUpdated(const std::vector<std::wstring>& dirs)
     }
 }
 
-bool TryFastMove(const std::wstring& src, const std::wstring& targetPath, DWORD srcAttrs)
+enum class FastMoveOutcome { Moved, FallbackShell, Locked, AccessDenied, Cancelled };
+
+FastMoveOutcome TryFastMove(const std::wstring& src, const std::wstring& targetPath, DWORD srcAttrs, const std::atomic<bool>* cancel)
 {
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        return FastMoveOutcome::Cancelled;
     const bool isDir = (srcAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    if (MoveFileExW(src.c_str(), targetPath.c_str(), 0)) {
+    if (MoveFileExW(src.c_str(), targetPath.c_str(), 0) != FALSE) {
         NotifyShellMoved(src, targetPath, isDir);
-        return true;
+        return FastMoveOutcome::Moved;
     }
-    if (GetLastError() == ERROR_NOT_SAME_DEVICE && !isDir && (srcAttrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &fad)) {
-            const uint64_t bytes = (uint64_t(fad.nFileSizeHigh) << 32) | uint64_t(fad.nFileSizeLow);
-            if (bytes <= 32ull * 1024ull * 1024ull && MoveFileExW(src.c_str(), targetPath.c_str(), MOVEFILE_COPY_ALLOWED)) {
-                NotifyShellMoved(src, targetPath, false);
-                return true;
-            }
+    const DWORD err = GetLastError();
+    if (IsSharingLockError(err))
+        return FastMoveOutcome::Locked;
+    if (IsAccessDeniedError(err))
+        return FastMoveOutcome::AccessDenied;
+    if (err == ERROR_NOT_SAME_DEVICE && !isDir && (srcAttrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        DWORD crossErr = ERROR_SUCCESS;
+        if (SafeAtomicCrossVolumeMoveFile(src, targetPath, cancel, &crossErr)) {
+            NotifyShellMoved(src, targetPath, false);
+            return FastMoveOutcome::Moved;
         }
+        if (crossErr == ERROR_REQUEST_ABORTED || (cancel && cancel->load(std::memory_order_relaxed)))
+            return FastMoveOutcome::Cancelled;
+        if (IsSharingLockError(crossErr))
+            return FastMoveOutcome::Locked;
+        if (IsAccessDeniedError(crossErr))
+            return FastMoveOutcome::AccessDenied;
     }
-    return false;
+    return FastMoveOutcome::FallbackShell;
 }
 
 std::wstring ExtensionLower(std::wstring_view fileName, bool isDir)
@@ -232,11 +302,46 @@ const wchar_t* BoxSortModeName(BoxSortMode mode)
 
 std::wstring UserDesktopDir() { return KnownFolderString(FOLDERID_Desktop); }
 
-std::wstring ResolveManagedBoxesRoot(std::wstring_view desktopDir, std::wstring_view documentsDir)
+std::wstring PublicDesktopDir() { return KnownFolderString(FOLDERID_PublicDesktop); }
+
+namespace {
+
+std::vector<std::wstring> DetectEnvSyncRoots()
+{
+    std::vector<std::wstring> roots;
+    for (const wchar_t* env : {L"OneDrive", L"OneDriveConsumer", L"OneDriveCommercial"}) {
+        const DWORD len = GetEnvironmentVariableW(env, nullptr, 0);
+        if (len <= 1 || len > 32768)
+            continue;
+        std::wstring buf(len - 1, L'\0');
+        if (GetEnvironmentVariableW(env, buf.data(), len) == len - 1) {
+            std::wstring norm = NormalizeBoxFolderPath(buf);
+            if (!norm.empty() && std::ranges::none_of(roots, [&](const std::wstring& r) { return IsSamePath(r, norm); }))
+                roots.push_back(std::move(norm));
+        }
+    }
+    return roots;
+}
+
+std::wstring MatchingSyncRoot(std::wstring_view path, const std::vector<std::wstring>& syncRoots)
+{
+    std::wstring best;
+    for (const std::wstring& root : syncRoots) {
+        if (!root.empty() && IsSubPathOrEqual(path, root) && root.size() > best.size())
+            best = NormalizePathCompare(root);
+    }
+    return best;
+}
+
+} // namespace
+
+std::wstring ResolveManagedBoxesRoot(std::wstring_view desktopDir, std::wstring_view documentsDir, const std::vector<std::wstring>& syncRoots)
 {
     const std::wstring desktop = NormalizeBoxFolderPath(desktopDir);
     const std::wstring docs = NormalizeBoxFolderPath(documentsDir);
-    if (!desktop.empty() && HasDriveLetter(desktop) && (docs.empty() || !SameDriveLetter(desktop, docs))) {
+    const bool diffDrive = docs.empty() || !SameDriveLetter(desktop, docs);
+    const bool diffSyncDomain = !syncRoots.empty() && !docs.empty() && (MatchingSyncRoot(desktop, syncRoots) != MatchingSyncRoot(docs, syncRoots));
+    if (!desktop.empty() && HasDriveLetter(desktop) && (diffDrive || diffSyncDomain)) {
         const std::wstring parent = ParentDirOfPath(desktop);
         if (!parent.empty())
             return JoinPath(parent, L"Atrium Boxes");
@@ -247,7 +352,8 @@ std::wstring ResolveManagedBoxesRoot(std::wstring_view desktopDir, std::wstring_
 std::wstring AtriumBoxesRootDir()
 {
     const std::wstring docs = KnownFolderString(FOLDERID_Documents);
-    const std::wstring preferred = ResolveManagedBoxesRoot(UserDesktopDir(), docs);
+    const std::vector<std::wstring> syncRoots = DetectEnvSyncRoots();
+    const std::wstring preferred = ResolveManagedBoxesRoot(UserDesktopDir(), docs, syncRoots);
     if (!preferred.empty() && EnsureDirectoryTree(preferred))
         return preferred;
     return docs.empty() ? std::wstring{} : JoinPath(docs, L"Atrium Boxes");
@@ -363,7 +469,11 @@ std::wstring UniqueFolderPath(const std::wstring& parentDir, std::wstring_view d
         if (!PathExists(next))
             return next;
     }
-    return candidate;
+    static std::atomic<uint64_t> fallbackSeq{0};
+    std::wstring fallback = JoinPath(baseParent, baseName + L" (" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                                     std::to_wstring(GetTickCount64()) + L"-" +
+                                                     std::to_wstring(fallbackSeq.fetch_add(1, std::memory_order_relaxed)) + L")");
+    return PathExists(fallback) ? std::wstring{} : fallback;
 }
 
 std::wstring UniqueChildPath(const std::wstring& destDir, const std::wstring& fileName, const std::vector<std::wstring>* extraReserved)
@@ -399,7 +509,10 @@ std::wstring UniqueChildPath(const std::wstring& destDir, const std::wstring& fi
         if (!isTaken(numbered))
             return numbered;
     }
-    return candidate;
+    static std::atomic<uint64_t> fallbackSeq{0};
+    std::wstring fallback = JoinPath(baseDir, stem + L" (" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) +
+                                                  L"-" + std::to_wstring(fallbackSeq.fetch_add(1, std::memory_order_relaxed)) + L")" + ext);
+    return isTaken(fallback) ? std::wstring{} : fallback;
 }
 
 bool EnsureDirectoryTree(const std::wstring& dir)
@@ -420,7 +533,89 @@ std::wstring EnsureManagedBoxDir(std::wstring_view title, const std::wstring& ro
     return EnsureDirectoryTree(folder) ? folder : std::wstring{};
 }
 
-std::vector<BoxFileEntry> EnumerateBoxFolder(const std::wstring& folder, BoxSortMode sort)
+bool SafeAtomicCrossVolumeMoveFile(const std::wstring& src, const std::wstring& targetPath, const std::atomic<bool>* cancel, DWORD* outError)
+{
+    auto fail = [&](DWORD err) {
+        if (outError)
+            *outError = err;
+        return false;
+    };
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        return fail(ERROR_REQUEST_ABORTED);
+    if (src.empty() || targetPath.empty())
+        return fail(ERROR_INVALID_PARAMETER);
+    if (PathExists(targetPath))
+        return fail(ERROR_ALREADY_EXISTS);
+
+    WIN32_FILE_ATTRIBUTE_DATA srcInfo{};
+    if (GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &srcInfo) == FALSE)
+        return fail(GetLastError());
+    if ((srcInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        return fail(ERROR_NOT_SUPPORTED);
+
+    // Reject locked/protected source early before copying bytes across volumes.
+    DWORD delCheckErr = ERROR_SUCCESS;
+    if (!CanDeletePath(src, delCheckErr))
+        return fail(delCheckErr);
+
+    const std::wstring destDir = ParentDirOfPath(targetPath);
+    if (destDir.empty())
+        return fail(ERROR_PATH_NOT_FOUND);
+
+    static std::atomic<uint64_t> tmpSeq{0};
+    const std::wstring tmpPath =
+        JoinPath(destDir, L".atrium-tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(tmpSeq.fetch_add(1, std::memory_order_relaxed)));
+
+    BOOL copyCancel = FALSE;
+    const BOOL copied = CopyFileExW(src.c_str(), tmpPath.c_str(), AtomicCopyProgress, const_cast<std::atomic<bool>*>(cancel), &copyCancel,
+                                    COPY_FILE_FAIL_IF_EXISTS);
+    auto cleanupTmp = [&]() {
+        DWORD ignoreErr = ERROR_SUCCESS;
+        DeleteSourceFileSafe(tmpPath, FILE_ATTRIBUTE_READONLY, ignoreErr);
+    };
+    if (copied == FALSE) {
+        const DWORD err = GetLastError();
+        cleanupTmp();
+        return fail(err);
+    }
+
+    // CopyFileExW copies FILE_ATTRIBUTE_READONLY onto tmpPath; temporarily clear it so VerifyAndFlushFile can open GENERIC_WRITE.
+    const bool srcReadOnly = (srcInfo.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if (srcReadOnly) {
+        const DWORD writableAttrs = srcInfo.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
+        SetFileAttributesW(tmpPath.c_str(), writableAttrs != 0 ? writableAttrs : FILE_ATTRIBUTE_NORMAL);
+    }
+
+    const uint64_t expectedBytes = (uint64_t(srcInfo.nFileSizeHigh) << 32) | uint64_t(srcInfo.nFileSizeLow);
+    DWORD verifyErr = ERROR_SUCCESS;
+    if (!VerifyAndFlushFile(tmpPath, expectedBytes, verifyErr)) {
+        cleanupTmp();
+        return fail(verifyErr);
+    }
+
+    if (MoveFileExW(tmpPath.c_str(), targetPath.c_str(), 0) == FALSE) {
+        const DWORD err = GetLastError();
+        cleanupTmp();
+        return fail(err);
+    }
+
+    if (srcReadOnly)
+        SetFileAttributesW(targetPath.c_str(), srcInfo.dwFileAttributes);
+
+    DWORD delErr = ERROR_SUCCESS;
+    if (!DeleteSourceFileSafe(src, srcInfo.dwFileAttributes, delErr)) {
+        // Source became locked/protected mid-transfer: roll back destination so we never leave duplicates or half-moves.
+        DWORD ignoreErr = ERROR_SUCCESS;
+        DeleteSourceFileSafe(targetPath, srcInfo.dwFileAttributes, ignoreErr);
+        return fail(delErr);
+    }
+
+    if (outError)
+        *outError = ERROR_SUCCESS;
+    return true;
+}
+
+std::vector<BoxFileEntry> EnumerateBoxFolder(const std::wstring& folder, BoxSortMode sort, bool includeHidden)
 {
     std::vector<BoxFileEntry> entries;
     const std::wstring clean = NormalizeBoxFolderPath(folder);
@@ -441,10 +636,10 @@ std::vector<BoxFileEntry> EnumerateBoxFolder(const std::wstring& folder, BoxSort
         const std::wstring fileName = fd.cFileName;
         if (fileName == L"." || fileName == L"..")
             continue;
-        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0)
+        if (!includeHidden && (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0)
             continue;
         const std::wstring folded = FoldCase(fileName);
-        if (folded == L"desktop.ini" || folded == L"thumbs.db")
+        if (folded == L"desktop.ini" || folded == L"thumbs.db" || folded.starts_with(L".atrium-tmp-"))
             continue;
 
         BoxFileEntry e;
@@ -504,7 +699,10 @@ BoxTransferResult TransferFilesToFolder(const std::vector<std::wstring>& sources
         std::wstring src;
         std::wstring targetPath;
         std::wstring targetName;
+        bool copy = false;
+        bool publicDesktopCopy = false;
     };
+    const std::wstring publicDesktop = PublicDesktopDir();
     std::vector<PendingShellOp> shellBatch;
     std::vector<std::wstring> reserved;
     std::unordered_set<std::wstring> seenSources;
@@ -536,24 +734,54 @@ BoxTransferResult TransferFilesToFolder(const std::vector<std::wstring>& sources
             ++result.failed;
             continue;
         }
-        if (!copy && IsSamePath(ParentDirOfPath(src), cleanDest))
+        bool itemCopy = copy;
+        bool publicDesktopCopy = false;
+        if (!itemCopy && !publicDesktop.empty() && IsSubPathOrEqual(src, publicDesktop)) {
+            DWORD delErr = ERROR_SUCCESS;
+            if (!CanDeletePath(src, delErr) && IsAccessDeniedError(delErr)) {
+                itemCopy = true;
+                publicDesktopCopy = true;
+            }
+        }
+        if (!itemCopy && IsSamePath(ParentDirOfPath(src), cleanDest))
             continue;
 
         const std::wstring fileName = FileNameOfPath(src);
         const std::wstring targetPath = UniqueChildPath(cleanDest, fileName, &reserved);
+        if (targetPath.empty()) {
+            ++result.failed;
+            continue;
+        }
         const std::wstring targetName = FileNameOfPath(targetPath);
 
-        if (!copy && TryFastMove(src, targetPath, srcAttrs)) {
-            reserved.push_back(targetPath);
-            result.destPaths.push_back(targetPath);
-            ++result.succeeded;
-            recordNotifyDir(ParentDirOfPath(src));
-            recordNotifyDir(cleanDest);
-            continue;
+        if (!itemCopy) {
+            const FastMoveOutcome outcome = TryFastMove(src, targetPath, srcAttrs, cancel);
+            if (outcome == FastMoveOutcome::Moved) {
+                reserved.push_back(targetPath);
+                result.destPaths.push_back(targetPath);
+                ++result.succeeded;
+                recordNotifyDir(ParentDirOfPath(src));
+                recordNotifyDir(cleanDest);
+                continue;
+            }
+            if (outcome == FastMoveOutcome::Locked) {
+                ++result.failed;
+                ++result.lockedFailed;
+                continue;
+            }
+            if (outcome == FastMoveOutcome::AccessDenied) {
+                ++result.failed;
+                ++result.accessDeniedFailed;
+                continue;
+            }
+            if (outcome == FastMoveOutcome::Cancelled) {
+                ++result.failed;
+                break;
+            }
         }
 
         reserved.push_back(targetPath);
-        shellBatch.push_back(PendingShellOp{src, targetPath, targetName});
+        shellBatch.push_back(PendingShellOp{src, targetPath, targetName, itemCopy, publicDesktopCopy});
     }
 
     if (!shellBatch.empty()) {
@@ -571,8 +799,8 @@ BoxTransferResult TransferFilesToFolder(const std::vector<std::wstring>& sources
                     ++result.failed;
                     continue;
                 }
-                const HRESULT hrQueue = copy ? op->CopyItem(srcItem.get(), destItem.get(), item.targetName.c_str(), nullptr)
-                                             : op->MoveItem(srcItem.get(), destItem.get(), item.targetName.c_str(), nullptr);
+                const HRESULT hrQueue = item.copy ? op->CopyItem(srcItem.get(), destItem.get(), item.targetName.c_str(), nullptr)
+                                                  : op->MoveItem(srcItem.get(), destItem.get(), item.targetName.c_str(), nullptr);
                 if (FAILED(hrQueue)) {
                     ++result.failed;
                     continue;
@@ -586,23 +814,29 @@ BoxTransferResult TransferFilesToFolder(const std::vector<std::wstring>& sources
                     auto sink = winrt::make_self<CancelProgressSink>(cancel);
                     advised = SUCCEEDED(op->Advise(sink.get(), &cookie));
                 }
-                const HRESULT hrPerf = op->PerformOperations();
+                (void)op->PerformOperations();
                 if (advised)
                     op->Unadvise(cookie);
-                BOOL aborted = FALSE;
-                const bool anyAborted = SUCCEEDED(op->GetAnyOperationsAborted(&aborted)) && aborted;
-                const bool okAll = SUCCEEDED(hrPerf) && !anyAborted && (!cancel || !cancel->load(std::memory_order_relaxed));
                 for (const PendingShellOp& item : queued) {
                     const bool destReady = PathExists(item.targetPath);
-                    const bool srcGone = copy || !PathExists(item.src);
-                    if (okAll && destReady && srcGone) {
+                    const bool srcGone = item.copy || !PathExists(item.src);
+                    if (destReady && srcGone) {
                         result.destPaths.push_back(item.targetPath);
                         ++result.succeeded;
-                        if (!copy)
+                        if (item.publicDesktopCopy)
+                            ++result.publicDesktopCopied;
+                        if (!item.copy)
                             recordNotifyDir(ParentDirOfPath(item.src));
                         recordNotifyDir(cleanDest);
                     } else {
                         ++result.failed;
+                        DWORD probeErr = ERROR_SUCCESS;
+                        if (!item.copy && !CanDeletePath(item.src, probeErr)) {
+                            if (IsSharingLockError(probeErr))
+                                ++result.lockedFailed;
+                            else if (IsAccessDeniedError(probeErr))
+                                ++result.accessDeniedFailed;
+                        }
                     }
                 }
             }
@@ -624,7 +858,7 @@ bool RecycleFile(const std::wstring& path, const std::atomic<bool>* cancel)
         return false;
     ScopedComApt com;
     winrt::com_ptr<IShellItem> item;
-    winrt::com_ptr<IFileOperation> op = CreateShellFileOperation();
+    winrt::com_ptr<IFileOperation> op = CreateShellFileOperation(true);
     if (!op || FAILED(SHCreateItemFromParsingName(clean.c_str(), nullptr, IID_PPV_ARGS(item.put()))) || !item)
         return false;
 
@@ -650,7 +884,7 @@ bool RemoveEmptyBoxDirectory(const std::wstring& dir)
     if (clean.empty() || IsDriveRoot(clean) || IsSamePath(clean, UserDesktopDir()))
         return false;
     const DWORD attrs = GetFileAttributesW(clean.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         return false;
 
     std::vector<std::wstring> autoMetadata;
@@ -690,7 +924,7 @@ BoxTransferResult ReturnFolderFilesToDesktop(const std::wstring& folder, const s
 {
     const std::wstring cleanFolder = NormalizeBoxFolderPath(folder);
     std::vector<std::wstring> names;
-    for (const BoxFileEntry& e : EnumerateBoxFolder(cleanFolder, BoxSortMode::Name))
+    for (const BoxFileEntry& e : EnumerateBoxFolder(cleanFolder, BoxSortMode::Name, true))
         names.push_back(e.name);
     return ReturnNamedFilesToDesktop(cleanFolder, names, desktopOverride, removeEmptyFolder, cancel);
 }
@@ -737,7 +971,7 @@ BoxStashResult StashNamedFilesToDesktop(const std::wstring& folder, const std::v
         if (attrs == INVALID_FILE_ATTRIBUTES)
             continue;
         const std::wstring targetPath = UniqueChildPath(desktop, name, &reserved);
-        if (TryFastMove(src, targetPath, attrs)) {
+        if (!targetPath.empty() && TryFastMove(src, targetPath, attrs, nullptr) == FastMoveOutcome::Moved) {
             reserved.push_back(targetPath);
             res.items.push_back(StashedBoxItem{FileNameOfPath(targetPath), name});
             ++res.moved;
@@ -754,17 +988,19 @@ BoxStashResult StashFolderFilesToDesktop(const std::wstring& folder, const std::
 {
     const std::wstring cleanFolder = NormalizeBoxFolderPath(folder);
     std::vector<std::wstring> names;
-    for (const BoxFileEntry& e : EnumerateBoxFolder(cleanFolder, BoxSortMode::Name))
+    for (const BoxFileEntry& e : EnumerateBoxFolder(cleanFolder, BoxSortMode::Name, true))
         names.push_back(e.name);
     return StashNamedFilesToDesktop(cleanFolder, names, desktopOverride);
 }
 
-BoxTransferResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const std::vector<StashedBoxItem>& items, const std::wstring& desktopOverride)
+BoxRestoreResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const std::vector<StashedBoxItem>& items, const std::wstring& desktopOverride)
 {
-    BoxTransferResult res;
+    BoxRestoreResult res;
     std::wstring cleanFolder, desktop;
-    if (!ResolveBoxAndDesktop(folder, desktopOverride, cleanFolder, desktop) || items.empty() || !EnsureDirectoryTree(cleanFolder))
+    if (!ResolveBoxAndDesktop(folder, desktopOverride, cleanFolder, desktop) || items.empty() || !EnsureDirectoryTree(cleanFolder)) {
+        res.remainingItems = items;
         return res;
+    }
 
     std::vector<std::wstring> reserved;
     std::unordered_set<std::wstring> seenDesktop;
@@ -774,18 +1010,20 @@ BoxTransferResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const s
         const std::wstring src = JoinPath(desktop, item.desktopName);
         const DWORD attrs = GetFileAttributesW(src.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES)
-            continue;
+            continue; // User removed or moved the file while Atrium was closed.
         if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && IsSubPathOrEqual(cleanFolder, src)) {
             ++res.failed;
+            res.remainingItems.push_back(item);
             continue;
         }
         const std::wstring targetPath = UniqueChildPath(cleanFolder, item.boxName, &reserved);
-        if (TryFastMove(src, targetPath, attrs)) {
+        if (!targetPath.empty() && TryFastMove(src, targetPath, attrs, nullptr) == FastMoveOutcome::Moved) {
             reserved.push_back(targetPath);
             res.destPaths.push_back(targetPath);
             ++res.succeeded;
         } else {
             ++res.failed;
+            res.remainingItems.push_back(item);
         }
     }
     if (res.succeeded > 0)

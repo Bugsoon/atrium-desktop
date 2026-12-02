@@ -223,7 +223,9 @@ public sealed partial class MainWindow : Window, IDisposable
                 Changed();
             },
             () => { Changed(); if (_page == 4) { ShowWidgetMap(); RefreshGallery(); } },
-            Changed);
+            Changed,
+            () => _ = OpenFileBoxStorageAsync(),
+            () => _ = ReturnAllFileBoxFilesAsync());
     }
 
     // A language switch builds the new settings window while this one is

@@ -24,17 +24,6 @@ bool Require(bool condition, const char* message)
     return false;
 }
 
-struct TempRegKeyGuard {
-    std::wstring subKey;
-    explicit TempRegKeyGuard(const std::wstring& prefix)
-        : subKey(prefix + L"_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()))
-    {
-    }
-    TempRegKeyGuard(const TempRegKeyGuard&) = delete;
-    TempRegKeyGuard& operator=(const TempRegKeyGuard&) = delete;
-    ~TempRegKeyGuard() { RegDeleteTreeW(HKEY_CURRENT_USER, subKey.c_str()); }
-};
-
 struct CoMemPidl {
     LPITEMIDLIST pidl = nullptr;
     explicit CoMemPidl(LPITEMIDLIST p = nullptr) : pidl(p) {}
@@ -123,30 +112,6 @@ bool TestMetadataAndParsing()
            Require(!pOther.has_value(), "regular desktop file does not match any system icon");
 }
 
-bool TestRegistryVisibilityToggle()
-{
-    TempRegKeyGuard reg(L"Software\\AtriumTest\\HideDesktopIcons");
-    if (!Require(IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::RecycleBin, reg.subKey), "RecycleBin visible by default when unset") ||
-        !Require(!IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::ThisPc, reg.subKey), "ThisPc hidden by default when unset")) {
-        return false;
-    }
-
-    if (!Require(SetDesktopSystemIconHidden(DesktopSystemIcon::ThisPc, false, reg.subKey) &&
-                     IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::ThisPc, reg.subKey),
-                 "SetDesktopSystemIconHidden(false) shows icon") ||
-        !Require(SetDesktopSystemIconHidden(DesktopSystemIcon::ThisPc, true, reg.subKey) &&
-                     !IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::ThisPc, reg.subKey),
-                 "SetDesktopSystemIconHidden(true) hides icon") ||
-        !Require(SetDesktopSystemIconHidden(DesktopSystemIcon::RecycleBin, true, reg.subKey) &&
-                     !IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::RecycleBin, reg.subKey) &&
-                     SetDesktopSystemIconHidden(DesktopSystemIcon::RecycleBin, false, reg.subKey) &&
-                     IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::RecycleBin, reg.subKey),
-                 "RecycleBin visibility toggles cleanly in registry")) {
-        return false;
-    }
-    return true;
-}
-
 bool TestShellIconsAndCidaExtraction()
 {
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -221,6 +186,6 @@ bool TestShellIconsAndCidaExtraction()
 
 int main()
 {
-    const bool ok = TestMetadataAndParsing() && TestRegistryVisibilityToggle() && TestShellIconsAndCidaExtraction();
+    const bool ok = TestMetadataAndParsing() && TestShellIconsAndCidaExtraction();
     return ok ? 0 : 1;
 }

@@ -84,7 +84,7 @@ void PaintFileBoxFace(Canvas& c, WidgetSize size, const WidgetContent& content, 
             c.Text(Tr(L"Drop files here"), D2D1::RectF(m.contentRect.left, viewMidY + 2.f + yShift, m.contentRect.right, viewMidY + 22.f + yShift),
                    11.5f, p.sub, DWRITE_FONT_WEIGHT_NORMAL, 1);
             if (showHint) {
-                c.Text(Tr(L"Stored in one Atrium Boxes folder; returns to Desktop on exit or removal"),
+                c.Text(Tr(L"Stored in Atrium Boxes; returns to Desktop on exit or removal"),
                        D2D1::RectF(m.contentRect.left + 4.f, viewMidY + 22.f + yShift, m.contentRect.right - 4.f, m.contentRect.bottom - 2.f), 9.5f,
                        p.faint, DWRITE_FONT_WEIGHT_NORMAL, 1, true);
             }

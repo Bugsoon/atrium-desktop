@@ -164,6 +164,126 @@ function Remove-PackageFile([string]$Path) {
     }
 }
 
+function Get-MatchingSyncRoot([string]$Path, [string[]]$Roots) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    $normPath = $Path.TrimEnd('\')
+    $best = ''
+    foreach ($root in $Roots) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        $normRoot = $root.TrimEnd('\')
+        $isMatch = $normPath.Equals($normRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            $normPath.StartsWith($normRoot + '\', [StringComparison]::OrdinalIgnoreCase)
+        if ($isMatch -and $normRoot.Length -gt $best.Length) { $best = $normRoot.ToLowerInvariant() }
+    }
+    return $best
+}
+
+function Get-AtriumBoxesDir {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    $syncRoots = @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial) | Where-Object { ![string]::IsNullOrWhiteSpace($_) }
+    if (![string]::IsNullOrWhiteSpace($desktop) -and $desktop.Length -ge 2 -and $desktop[1] -eq ':') {
+        $sameDrive = ![string]::IsNullOrWhiteSpace($docs) -and $docs.Length -ge 2 -and $docs[1] -eq ':' -and
+            ([char]::ToUpperInvariant($desktop[0]) -eq [char]::ToUpperInvariant($docs[0]))
+        $sameSync = (Get-MatchingSyncRoot $desktop $syncRoots) -eq (Get-MatchingSyncRoot $docs $syncRoots)
+        if (!$sameDrive -or !$sameSync) {
+            $parent = [IO.Path]::GetDirectoryName($desktop.TrimEnd('\'))
+            if (![string]::IsNullOrWhiteSpace($parent)) { return (Join-Path $parent 'Atrium Boxes') }
+        }
+    }
+    if (![string]::IsNullOrWhiteSpace($docs)) { return (Join-Path $docs 'Atrium Boxes') }
+    return ''
+}
+
+function Get-UniqueDesktopTarget([string]$DesktopDir, [string]$ItemName) {
+    $candidate = Join-Path $DesktopDir $ItemName
+    if (!(Test-Path -LiteralPath $candidate)) { return $candidate }
+    $dot = $ItemName.LastIndexOf('.')
+    $hasExt = $dot -gt 0 -and ($dot + 1) -lt $ItemName.Length
+    $stem = if ($hasExt) { $ItemName.Substring(0, $dot) } else { $ItemName }
+    $ext = if ($hasExt) { $ItemName.Substring($dot) } else { '' }
+    for ($i = 2; $i -lt 10000; $i++) {
+        $next = Join-Path $DesktopDir "$stem ($i)$ext"
+        if (!(Test-Path -LiteralPath $next)) { return $next }
+    }
+    $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $fallback = Join-Path $DesktopDir "$stem ($suffix)$ext"
+    if (Test-Path -LiteralPath $fallback) { return '' }
+    return $fallback
+}
+
+function Test-IsReparsePoint([IO.FileSystemInfo]$Item) {
+    return ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+}
+
+function Get-ManagedUserFileCount([string]$RootDir) {
+    if ([string]::IsNullOrWhiteSpace($RootDir) -or !(Test-Path -LiteralPath $RootDir -PathType Container)) { return 0 }
+    $rootItem = Get-Item -LiteralPath $RootDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $rootItem -or (Test-IsReparsePoint $rootItem)) { return 0 }
+    $count = 0
+    $queue = New-Object 'System.Collections.Generic.Queue[string]'
+    $queue.Enqueue($RootDir)
+    while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        foreach ($item in @(Get-ChildItem -LiteralPath $cur -Force -ErrorAction SilentlyContinue)) {
+            if ($item.PSIsContainer) {
+                if (Test-IsReparsePoint $item) {
+                    $count++
+                } else {
+                    $queue.Enqueue($item.FullName)
+                }
+            } else {
+                if ($item.Name -ieq 'desktop.ini' -or $item.Name -ieq 'thumbs.db' -or $item.Name.StartsWith('.atrium-tmp-', [StringComparison]::OrdinalIgnoreCase)) { continue }
+                $count++
+            }
+        }
+    }
+    return $count
+}
+
+function Remove-EmptyBoxDirSafe([string]$DirPath) {
+    if ([string]::IsNullOrWhiteSpace($DirPath) -or !(Test-Path -LiteralPath $DirPath -PathType Container)) { return }
+    $dirInfo = Get-Item -LiteralPath $DirPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $dirInfo -or (Test-IsReparsePoint $dirInfo)) { return }
+    $metaFiles = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($child in @(Get-ChildItem -LiteralPath $DirPath -Force -ErrorAction SilentlyContinue)) {
+        $isMeta = !$child.PSIsContainer -and ($child.Name -ieq 'desktop.ini' -or $child.Name -ieq 'thumbs.db')
+        if (!$isMeta) { return }
+        $metaFiles.Add($child.FullName)
+    }
+    foreach ($meta in $metaFiles) {
+        try {
+            [IO.File]::SetAttributes($meta, [IO.FileAttributes]::Normal)
+            [IO.File]::Delete($meta)
+        } catch { return }
+    }
+    try { [IO.Directory]::Delete($DirPath, $false) } catch { }
+}
+
+function Restore-AtriumBoxesToDesktop([string]$BoxesRoot) {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    if ([string]::IsNullOrWhiteSpace($desktop) -or !(Test-Path -LiteralPath $BoxesRoot -PathType Container)) { return }
+    $rootInfo = Get-Item -LiteralPath $BoxesRoot -Force -ErrorAction SilentlyContinue
+    if ($null -eq $rootInfo -or (Test-IsReparsePoint $rootInfo)) { return }
+    foreach ($entry in @(Get-ChildItem -LiteralPath $BoxesRoot -Force)) {
+        if ($entry.PSIsContainer -and !(Test-IsReparsePoint $entry)) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $entry.FullName -Force)) {
+                if (!$child.PSIsContainer -and ($child.Name -ieq 'desktop.ini' -or $child.Name -ieq 'thumbs.db' -or $child.Name.StartsWith('.atrium-tmp-', [StringComparison]::OrdinalIgnoreCase))) { continue }
+                $dest = Get-UniqueDesktopTarget $desktop $child.Name
+                if ([string]::IsNullOrWhiteSpace($dest)) { continue }
+                try { Move-Item -LiteralPath $child.FullName -Destination $dest -ErrorAction Stop } catch { }
+            }
+            Remove-EmptyBoxDirSafe $entry.FullName
+        } else {
+            if (!$entry.PSIsContainer -and ($entry.Name -ieq 'desktop.ini' -or $entry.Name -ieq 'thumbs.db' -or $entry.Name.StartsWith('.atrium-tmp-', [StringComparison]::OrdinalIgnoreCase))) { continue }
+            $dest = Get-UniqueDesktopTarget $desktop $entry.Name
+            if ([string]::IsNullOrWhiteSpace($dest)) { continue }
+            try { Move-Item -LiteralPath $entry.FullName -Destination $dest -ErrorAction Stop } catch { }
+        }
+    }
+    Remove-EmptyBoxDirSafe $BoxesRoot
+}
+
 $installMutex = $null
 $installMutexAcquired = $false
 $failed = $false
@@ -277,6 +397,25 @@ try {
         try {
             if (!$quit.WaitForExit(15000) -or $quit.ExitCode -ne 0) { throw 'Atrium 未能退出，请关闭后重试。' }
         } finally { $quit.Dispose() }
+    }
+
+    # Guard user files in Atrium Boxes (e.g. if a previous crash skipped exit restore): never silently delete them.
+    $boxesRoot = Get-AtriumBoxesDir
+    if ($boxesRoot -and (Test-Path -LiteralPath $boxesRoot -PathType Container)) {
+        $managedFileCount = Get-ManagedUserFileCount $boxesRoot
+        if ($managedFileCount -gt 0) {
+            if ($Quiet) {
+                Write-Output "保留托管收纳目录中的 $managedFileCount 个文件：$boxesRoot"
+            } else {
+                $boxAnswer = [Windows.Forms.MessageBox]::Show(
+                    "检测到托管收纳目录中仍有 $managedFileCount 个文件：`n$boxesRoot`n`n点击 [是] 将这些文件安全还原回桌面并继续卸载；点击 [否] 保留该目录并继续卸载；点击 [取消] 中止卸载。",
+                    'Atrium', 'YesNoCancel', 'Warning', 'Button1')
+                if ($boxAnswer -eq [Windows.Forms.DialogResult]::Cancel) { exit 0 }
+                if ($boxAnswer -eq [Windows.Forms.DialogResult]::Yes) {
+                    Restore-AtriumBoxesToDesktop $boxesRoot
+                }
+            }
+        }
     }
 
     $shell = New-Object -ComObject WScript.Shell

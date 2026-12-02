@@ -5,15 +5,11 @@
 #include "shell/file_box_fs.h"
 #include "shell/shell_icon.h"
 #include "shell/shell_launch.h"
-#include "shell/shell_taskbar.h"
 #include "win32_path.h"
 
-#include <exdisp.h>
 #include <objbase.h>
 #include <ole2.h>
-#include <servprov.h>
 #include <shellapi.h>
-#include <shldisp.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winrt/base.h>
@@ -29,7 +25,6 @@ namespace atrium {
 
 namespace {
 
-constexpr const wchar_t* kHideDesktopIconsSubKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel";
 constexpr const wchar_t* kControlPanelCategoryClsid = L"{26EE0668-A00A-44D7-9371-BEB064C98683}";
 constexpr const wchar_t* kLegacyNetworkClsid = L"{208D2C60-3AEA-1069-A2D7-08002B30309D}";
 
@@ -94,22 +89,6 @@ struct ScopedHGlobalLock {
             GlobalUnlock(hg);
     }
 };
-
-std::wstring NormalizeRegSubKey(std::wstring_view regSubKeyOverride)
-{
-    return regSubKeyOverride.empty() ? std::wstring(kHideDesktopIconsSubKey) : std::wstring(regSubKeyOverride);
-}
-
-bool ReadRegDword(HKEY root, const std::wstring& subKey, const wchar_t* valueName, DWORD& outVal)
-{
-    DWORD type = 0;
-    DWORD data = 0;
-    DWORD size = sizeof(data);
-    if (RegGetValueW(root, subKey.c_str(), valueName, RRF_RT_REG_DWORD, &type, &data, &size) != ERROR_SUCCESS || size != sizeof(data))
-        return false;
-    outVal = data;
-    return true;
-}
 
 bool ValidatePidlBounds(const uint8_t* base, SIZE_T totalBytes, UINT offset)
 {
@@ -257,61 +236,13 @@ uint64_t RecycleBinIconStamp()
 
 bool IsRecycleBinEmpty() { return RecycleBinIconStamp() == 0ULL; }
 
-bool IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon icon, std::wstring_view regSubKeyOverride)
-{
-    const std::wstring subKey = NormalizeRegSubKey(regSubKeyOverride);
-    const wchar_t* clsid = DesktopSystemIconClsid(icon);
-    DWORD val = 0;
-    if (ReadRegDword(HKEY_CURRENT_USER, subKey, clsid, val))
-        return val == 0;
-    if (regSubKeyOverride.empty() && ReadRegDword(HKEY_LOCAL_MACHINE, subKey, clsid, val))
-        return val == 0;
-    // Windows enables Recycle Bin by default when no HideDesktopIcons value exists.
-    return icon == DesktopSystemIcon::RecycleBin;
-}
-
-bool SetDesktopSystemIconHidden(DesktopSystemIcon icon, bool hidden, std::wstring_view regSubKeyOverride)
-{
-    const std::wstring subKey = NormalizeRegSubKey(regSubKeyOverride);
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, subKey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
-        return false;
-    const DWORD val = hidden ? 1UL : 0UL;
-    const LSTATUS st = RegSetValueExW(key, DesktopSystemIconClsid(icon), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
-    RegCloseKey(key);
-    return st == ERROR_SUCCESS;
-}
-
-void RefreshDesktopShellView()
+void NotifyDesktopIconsUpdated()
 {
     PIDLIST_ABSOLUTE desktopPidl = nullptr;
     if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_Desktop, 0, nullptr, &desktopPidl)) && desktopPidl) {
         ScopedCoTaskMem mem(desktopPidl);
         SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, desktopPidl, nullptr);
     }
-    const HWND shellWnd = GetShellWindow();
-    if (!shellWnd || !ShellResponsive(shellWnd, 300, false))
-        return;
-
-    winrt::com_ptr<IShellWindows> shellWindows;
-    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(shellWindows.put()))) || !shellWindows)
-        return;
-    VARIANT empty{};
-    VariantInit(&empty);
-    long hwndOut = 0;
-    winrt::com_ptr<IDispatch> desktopDisp;
-    if (shellWindows->FindWindowSW(&empty, &empty, SWC_DESKTOP, &hwndOut, SWFO_NEEDDISPATCH, desktopDisp.put()) != S_OK || !desktopDisp)
-        return;
-    auto provider = desktopDisp.try_as<IServiceProvider>();
-    if (!provider)
-        return;
-    winrt::com_ptr<IShellBrowser> browser;
-    if (FAILED(provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(browser.put()))) || !browser)
-        return;
-    winrt::com_ptr<IShellView> view;
-    if (FAILED(browser->QueryActiveShellView(view.put())) || !view)
-        return;
-    view->Refresh();
 }
 
 std::vector<DesktopSystemIcon> ExtractDesktopSystemIconsFromDataObject(IDataObject* data)

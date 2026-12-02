@@ -117,8 +117,8 @@ struct WidgetContent {
     float boxExpandT = 1.f;
     float boxScrollAlpha = 0.f;
     std::vector<StashedBoxItem> stashedItems;
-    std::vector<std::wstring> managedItems;
-    std::vector<BoxSystemIconEntry> systemIcons;
+    std::vector<std::wstring> legacyManagedItems;
+    std::vector<DesktopSystemIcon> systemIcons;
 };
 
 // What every widget may show.

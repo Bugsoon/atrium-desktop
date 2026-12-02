@@ -29,6 +29,9 @@ struct BoxFileEntry {
 struct BoxTransferResult {
     int succeeded = 0;
     int failed = 0;
+    int lockedFailed = 0;
+    int accessDeniedFailed = 0;
+    int publicDesktopCopied = 0;
     std::vector<std::wstring> destPaths;
 };
 
@@ -43,11 +46,20 @@ struct BoxStashResult {
     std::vector<StashedBoxItem> items;
 };
 
+struct BoxRestoreResult {
+    int succeeded = 0;
+    int failed = 0;
+    std::vector<std::wstring> destPaths;
+    std::vector<StashedBoxItem> remainingItems;
+};
+
 BoxSortMode ParseBoxSortMode(std::wstring_view text);
 const wchar_t* BoxSortModeName(BoxSortMode mode);
 
 std::wstring UserDesktopDir();
-std::wstring ResolveManagedBoxesRoot(std::wstring_view desktopDir, std::wstring_view documentsDir);
+std::wstring PublicDesktopDir();
+std::wstring ResolveManagedBoxesRoot(std::wstring_view desktopDir, std::wstring_view documentsDir,
+                                     const std::vector<std::wstring>& syncRoots = {});
 std::wstring AtriumBoxesRootDir();
 
 std::wstring NormalizeBoxFolderPath(std::wstring_view path);
@@ -65,8 +77,10 @@ std::wstring UniqueChildPath(const std::wstring& destDir, const std::wstring& fi
 bool EnsureDirectoryTree(const std::wstring& dir);
 bool RemoveEmptyBoxDirectory(const std::wstring& dir);
 std::wstring EnsureManagedBoxDir(std::wstring_view title, const std::wstring& rootOverride = {});
+bool SafeAtomicCrossVolumeMoveFile(const std::wstring& src, const std::wstring& targetPath, const std::atomic<bool>* cancel = nullptr,
+                                   DWORD* outError = nullptr);
 
-std::vector<BoxFileEntry> EnumerateBoxFolder(const std::wstring& folder, BoxSortMode sort = BoxSortMode::Name);
+std::vector<BoxFileEntry> EnumerateBoxFolder(const std::wstring& folder, BoxSortMode sort = BoxSortMode::Name, bool includeHidden = false);
 
 BoxTransferResult TransferFilesToFolder(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool copy,
                                           const std::atomic<bool>* cancel = nullptr);
@@ -77,8 +91,8 @@ BoxTransferResult ReturnNamedFilesToDesktop(const std::wstring& folder, const st
                                               bool removeEmptyFolder = false, const std::atomic<bool>* cancel = nullptr);
 BoxStashResult StashNamedFilesToDesktop(const std::wstring& folder, const std::vector<std::wstring>& names, const std::wstring& desktopOverride = {});
 BoxStashResult StashFolderFilesToDesktop(const std::wstring& folder, const std::wstring& desktopOverride = {});
-BoxTransferResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const std::vector<StashedBoxItem>& items,
-                                             const std::wstring& desktopOverride = {});
+BoxRestoreResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const std::vector<StashedBoxItem>& items,
+                                            const std::wstring& desktopOverride = {});
 
 class FileBoxWatch {
 public:
