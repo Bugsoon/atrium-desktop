@@ -89,16 +89,26 @@ void DesktopWidgets::QueueBoxReturnToDesktop(Widget& w, std::wstring path) { Que
 
 void DesktopWidgets::QueueBoxReturnFolder(Widget& w)
 {
-    if (w.removing || w.content.folder.empty())
+    if (w.removing)
         return;
-    ++w.transferring;
-    EnsureBoxHoverWatch();
-    FileJob job;
-    job.op = FileJob::Op::ReturnFolder;
-    job.widget = &w;
-    job.folder = w.content.folder;
-    job.removeEmptyFolder = false;
-    EnqueueFileJob(std::move(job));
+    const bool clearedSysIcons = !w.content.systemIcons.empty();
+    if (clearedSysIcons) {
+        w.content.systemIcons.clear();
+        Save();
+        RequestBoxLoad(w);
+    }
+    if (!w.content.folder.empty()) {
+        ++w.transferring;
+        EnsureBoxHoverWatch();
+        FileJob job;
+        job.op = FileJob::Op::ReturnFolder;
+        job.widget = &w;
+        job.folder = w.content.folder;
+        job.removeEmptyFolder = false;
+        EnqueueFileJob(std::move(job));
+    }
+    if (clearedSysIcons)
+        RequestDesktopSysIconSync();
 }
 
 void DesktopWidgets::OpenManagedBoxesFolder()
@@ -126,10 +136,20 @@ void DesktopWidgets::ReturnAllManagedBoxesToDesktop()
             folders.push_back(clean);
     };
 
+    bool clearedSysIcons = false;
     for (const auto& w : widgets_) {
-        if (!w->removing && w->kind == WidgetKind::FileBox && w->content.managed && !w->content.folder.empty())
-            addUniqueFolder(w->content.folder);
+        if (!w->removing && w->kind == WidgetKind::FileBox && w->content.managed) {
+            if (!w->content.folder.empty())
+                addUniqueFolder(w->content.folder);
+            if (!w->content.systemIcons.empty()) {
+                w->content.systemIcons.clear();
+                clearedSysIcons = true;
+                RequestBoxLoad(*w);
+            }
+        }
     }
+    if (clearedSysIcons)
+        Save();
     const std::wstring root = AtriumBoxesRootDir();
     if (!root.empty()) {
         for (const BoxFileEntry& e : EnumerateBoxFolder(root, BoxSortMode::Name)) {
@@ -137,13 +157,14 @@ void DesktopWidgets::ReturnAllManagedBoxesToDesktop()
                 addUniqueFolder(e.fullPath);
         }
     }
-    if (folders.empty())
-        return;
-
-    FileJob job;
-    job.op = FileJob::Op::ReturnAllManaged;
-    job.folders = std::move(folders);
-    EnqueueFileJob(std::move(job));
+    if (!folders.empty()) {
+        FileJob job;
+        job.op = FileJob::Op::ReturnAllManaged;
+        job.folders = std::move(folders);
+        EnqueueFileJob(std::move(job));
+    }
+    if (clearedSysIcons)
+        RequestDesktopSysIconSync();
 }
 
 void DesktopWidgets::QueueEmptyRecycleBin(Widget& w)
@@ -156,6 +177,28 @@ void DesktopWidgets::QueueEmptyRecycleBin(Widget& w)
     job.op = FileJob::Op::EmptyRecycleBin;
     job.widget = &w;
     EnqueueFileJob(std::move(job));
+}
+
+void DesktopWidgets::RequestDesktopSysIconSync()
+{
+    if (sysIconSyncGate_.RequestSync())
+        SyncDesktopSystemIcons();
+}
+
+void DesktopWidgets::SyncDesktopSystemIcons() const
+{
+    if (!onSyncDesktopSystemIcons)
+        return;
+    std::vector<DesktopSystemIcon> desired;
+    if (enabled_) {
+        for (const auto& w : widgets_) {
+            if (w->removing || w->kind != WidgetKind::FileBox)
+                continue;
+            desired.insert(desired.end(), w->content.systemIcons.begin(), w->content.systemIcons.end());
+        }
+        CanonicalizeDesktopSystemIcons(desired);
+    }
+    onSyncDesktopSystemIcons(desired);
 }
 
 void DesktopWidgets::AddSystemIconsToBox(Widget& w, const std::vector<DesktopSystemIcon>& icons)
@@ -171,6 +214,7 @@ void DesktopWidgets::AddSystemIconsToBox(Widget& w, const std::vector<DesktopSys
     }
     if (changed) {
         Save();
+        RequestDesktopSysIconSync();
         RequestBoxLoad(w);
     }
 }
@@ -184,6 +228,7 @@ void DesktopWidgets::RemoveSystemIconFromBox(Widget& w, DesktopSystemIcon icon)
     if (w.content.systemIcons.size() == before)
         return;
     Save();
+    RequestDesktopSysIconSync();
     RequestBoxLoad(w);
 }
 
@@ -198,6 +243,7 @@ void DesktopWidgets::MoveSystemIconToBox(Widget& from, Widget& to, DesktopSystem
     if (std::ranges::find(to.content.systemIcons, icon) == to.content.systemIcons.end())
         to.content.systemIcons.push_back(icon);
     Save();
+    RequestDesktopSysIconSync();
     RequestBoxLoad(from);
     RequestBoxLoad(to);
 }

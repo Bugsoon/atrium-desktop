@@ -159,6 +159,13 @@ void BindNoteAndWidgetCallbacks()
         if (!g_app.calendar->Visible())
             ToggleCalendar();
     };
+    g_app.widgets->onSyncDesktopSystemIcons = [](const std::vector<DesktopSystemIcon>& desired) {
+        if (!g_app.chrome)
+            return;
+        g_app.chrome->SyncDesktopSystemIcons(desired);
+        if (g_app.chrome->HasGuardedChanges())
+            EnsureGuard(g_app.guard);
+    };
     g_app.notes->bellRect = [] { return ActiveBar().EntryRect(L"#notify"); };
     g_app.notes->barRect = [] { return ActiveBar().BarRect(); };
     g_app.notes->onUnread = [](int n) { ForBars([&](Bar& bar) { bar.SetUnread(n); }); };

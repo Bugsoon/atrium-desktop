@@ -132,6 +132,7 @@ void DesktopWidgets::SetEnabled(bool on)
         showHook_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, OnWinEvent, 0, 0, flags);
         uncloakHook_ = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, OnWinEvent, 0, 0, flags);
         Restack();
+        SyncDesktopSystemIcons();
         Log(L"widgets: on (%zu)", widgets_.size());
     } else {
         for (HWINEVENTHOOK* h : {&hook_, &minHook_, &showHook_, &uncloakHook_})
@@ -156,9 +157,12 @@ void DesktopWidgets::SetEnabled(bool on)
         for (auto& w : widgets_)
             TeardownFileBox(*w);
         StopFileWorker(false);
+        ++fileOpEpoch_;
+        sysIconSyncGate_.Reset();
         if (!skipStashOnExit_)
             StashManagedBoxesToDesktop();
         Clear();
+        SyncDesktopSystemIcons();
         ParkTopmostFloor();
         Log(L"widgets: off");
     }
@@ -399,6 +403,8 @@ void DesktopWidgets::RemoveNow(Widget& w)
         gone->surface->Hide(false);
     if (wasEdge)
         LayoutEdgeDrawers(true);
+    if (gone->kind == WidgetKind::FileBox && !gone->content.systemIcons.empty())
+        RequestDesktopSysIconSync();
     Save();
     Log(L"widgets: removed %s", NameOf(gone->kind));
 }

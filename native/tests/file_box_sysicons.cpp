@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -88,6 +89,18 @@ bool TestMetadataAndParsing()
             return false;
     }
     if (!Require(!ParseDesktopSystemIconId(L"unknown").has_value(), "unknown system icon id rejected"))
+        return false;
+    if (!Require(ParseDesktopSystemIconToken(L"this-pc") == DesktopSystemIcon::ThisPc &&
+                     ParseDesktopSystemIconToken(L"{645ff040-5081-101b-9f08-00aa002f954e}") == DesktopSystemIcon::RecycleBin &&
+                     !ParseDesktopSystemIconToken(L"{00000000-0000-0000-0000-000000000000}").has_value(),
+                 "ParseDesktopSystemIconToken allowlists only the 5 desktop system icons"))
+        return false;
+    std::vector<DesktopSystemIcon> canon = {DesktopSystemIcon::UserFiles, DesktopSystemIcon::ThisPc, DesktopSystemIcon::UserFiles,
+                                            DesktopSystemIcon::RecycleBin};
+    CanonicalizeDesktopSystemIcons(canon);
+    if (!Require(canon.size() == 3 && canon[0] == DesktopSystemIcon::ThisPc && canon[1] == DesktopSystemIcon::RecycleBin &&
+                     canon[2] == DesktopSystemIcon::UserFiles,
+                 "CanonicalizeDesktopSystemIcons sorts and deduplicates"))
         return false;
 
     const auto p1 = ParseDesktopSystemIconFromParsingName(L"::{20d04fe0-3aea-1069-a2d8-08002b30309d}");
@@ -178,10 +191,176 @@ bool TestShellIconsAndCidaExtraction()
     return ok;
 }
 
+bool TestIsolatedRegistryVisibility()
+{
+    const std::wstring testSubKey =
+        L"Software\\AtriumTest\\HideDesktopIcons-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    struct ScopedRegCleanup {
+        std::wstring key;
+        ~ScopedRegCleanup() { RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str()); }
+    } cleanup{testSubKey};
+
+    // Absent values: Windows defaults Recycle Bin to visible and the other 4 to hidden.
+    if (!Require(IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::RecycleBin, testSubKey), "absent Recycle Bin defaults visible") ||
+        !Require(!IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::ThisPc, testSubKey), "absent This PC defaults hidden") ||
+        !Require(!IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::UserFiles, testSubKey), "absent User's Files defaults hidden"))
+        return false;
+
+    // Seed isolated key: 4 visible (0), User's Files pre-hidden (1).
+    for (DesktopSystemIcon icon :
+         {DesktopSystemIcon::ThisPc, DesktopSystemIcon::RecycleBin, DesktopSystemIcon::ControlPanel, DesktopSystemIcon::Network}) {
+        if (!Require(SetDesktopSystemIconHidden(icon, false, testSubKey), "seed visible icon in isolated key"))
+            return false;
+    }
+    if (!Require(SetDesktopSystemIconHidden(DesktopSystemIcon::UserFiles, true, testSubKey), "seed pre-hidden UserFiles in isolated key"))
+        return false;
+
+    // Hiding only This PC leaves every other icon untouched.
+    if (!Require(SetDesktopSystemIconHidden(DesktopSystemIcon::ThisPc, true, testSubKey), "hide only This PC in isolated key"))
+        return false;
+    return Require(!IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::ThisPc, testSubKey), "This PC is hidden") &&
+           Require(IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::RecycleBin, testSubKey), "Recycle Bin stays visible") &&
+           Require(IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::ControlPanel, testSubKey), "Control Panel stays visible") &&
+           Require(IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::Network, testSubKey), "Network stays visible") &&
+           Require(!IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::UserFiles, testSubKey), "User's Files stays pre-hidden");
+}
+
+struct MockDesktopSysIconEnv {
+    std::map<DesktopSystemIcon, bool> visible = {
+        {DesktopSystemIcon::ThisPc, true},
+        {DesktopSystemIcon::RecycleBin, true},
+        {DesktopSystemIcon::ControlPanel, true},
+        {DesktopSystemIcon::Network, true},
+        {DesktopSystemIcon::UserFiles, false},
+    };
+    std::vector<DesktopSystemIcon> owned;
+    std::vector<DesktopSystemIcon> persisted;
+    std::vector<std::string> log;
+    int refreshCalls = 0;
+    bool saveOk = true;
+    bool hideOk = true;
+    bool restoreOk = true;
+
+    DesktopSysIconOps Ops()
+    {
+        return DesktopSysIconOps{
+            .isVisibleOnDesktop = [this](DesktopSystemIcon icon) { return visible[icon]; },
+            .setHidden =
+                [this](DesktopSystemIcon icon, bool hidden) {
+                    log.push_back(std::string(hidden ? "hide:" : "show:") + std::to_string(static_cast<int>(icon)));
+                    if ((hidden && !hideOk) || (!hidden && !restoreOk))
+                        return false;
+                    visible[icon] = !hidden;
+                    return true;
+                },
+            .refreshDesktop = [this] { ++refreshCalls; },
+        };
+    }
+
+    bool Sync(const std::vector<DesktopSystemIcon>& desired)
+    {
+        return ApplyDesktopSysIconsSync(desired, owned, Ops(), [this](const std::vector<DesktopSystemIcon>& next) {
+            log.emplace_back("save:" + std::to_string(next.size()));
+            if (!saveOk)
+                return false;
+            persisted = next;
+            return true;
+        });
+    }
+};
+
+bool TestSyncPerIconAndRefcounting()
+{
+    MockDesktopSysIconEnv env;
+
+    // 1. Hide only This PC: save happens BEFORE registry write; other icons untouched.
+    const bool hidThisPc = env.Sync({DesktopSystemIcon::ThisPc});
+    const bool hideOrderOk = env.log.size() == 2 && env.log[0] == "save:1" && env.log[1] == "hide:0";
+    const bool othersUntouched = !env.visible[DesktopSystemIcon::ThisPc] && env.visible[DesktopSystemIcon::RecycleBin] &&
+                                 env.visible[DesktopSystemIcon::ControlPanel] && env.visible[DesktopSystemIcon::Network] &&
+                                 !env.visible[DesktopSystemIcon::UserFiles];
+    if (!Require(hidThisPc && hideOrderOk && env.refreshCalls == 1 && othersUntouched, "sync persists before hiding only This PC") ||
+        !Require(env.owned.size() == 1 && env.owned[0] == DesktopSystemIcon::ThisPc && env.persisted == env.owned, "owned/persisted track only This PC"))
+        return false;
+
+    // 2. Adding pre-hidden UserFiles must NOT record it, touch registry, or refresh desktop.
+    env.log.clear();
+    if (!Require(!env.Sync({DesktopSystemIcon::ThisPc, DesktopSystemIcon::UserFiles}) && env.log.empty() && env.refreshCalls == 1 && env.owned.size() == 1 &&
+                     !env.visible[DesktopSystemIcon::UserFiles],
+                 "adding pre-hidden UserFiles is a no-op"))
+        return false;
+
+    // 3. Multi-box refcount: still referenced by another box -> no registry write.
+    env.log.clear();
+    if (!Require(!env.Sync({DesktopSystemIcon::ThisPc}) && env.log.empty() && !env.visible[DesktopSystemIcon::ThisPc] && env.refreshCalls == 1,
+                 "still referenced by another box stays hidden"))
+        return false;
+
+    // 4. Removing last box (or clean exit): restores This PC to visible, leaves UserFiles hidden.
+    env.log.clear();
+    const bool restored = env.Sync({});
+    return Require(restored && env.visible[DesktopSystemIcon::ThisPc] && !env.visible[DesktopSystemIcon::UserFiles],
+                   "empty desired restores Atrium-hidden This PC and keeps UserFiles hidden") &&
+           Require(env.owned.empty() && env.persisted.empty() && env.refreshCalls == 2, "owned/persisted cleared and desktop refreshed once");
+}
+
+bool TestSyncFailureHandlingAndUndo()
+{
+    MockDesktopSysIconEnv env;
+
+    // 1. Save failure refuses to hide anything.
+    env.saveOk = false;
+    if (!Require(!env.Sync({DesktopSystemIcon::RecycleBin}) && env.visible[DesktopSystemIcon::RecycleBin] && env.owned.empty() && env.refreshCalls == 0,
+                 "save failure aborts hide"))
+        return false;
+
+    // 2. Hide write failure rolls back recovery claim in system.json.
+    env.saveOk = true;
+    env.hideOk = false;
+    if (!Require(!env.Sync({DesktopSystemIcon::RecycleBin}) && env.owned.empty() && env.persisted.empty() && env.visible[DesktopSystemIcon::RecycleBin],
+                 "failed hide rolled back from persisted recovery record"))
+        return false;
+
+    // 3. Restore failure keeps icon in owned/persisted for retry, then succeeds on retry.
+    env.hideOk = true;
+    if (!Require(env.Sync({DesktopSystemIcon::ControlPanel}), "hide Control Panel"))
+        return false;
+    env.restoreOk = false;
+    if (!Require(!env.Sync({}) && env.owned.size() == 1 && env.owned[0] == DesktopSystemIcon::ControlPanel && env.persisted == env.owned &&
+                     !env.visible[DesktopSystemIcon::ControlPanel],
+                 "failed restore keeps recovery record for retry"))
+        return false;
+    env.restoreOk = true;
+    if (!Require(env.Sync({}) && env.owned.empty() && env.persisted.empty() && env.visible[DesktopSystemIcon::ControlPanel],
+                 "retry restore restores Control Panel and clears record"))
+        return false;
+
+    // 4. ApplyDesktopSysIconsUndo restores recorded icons with one refresh and retains failures.
+    env.visible[DesktopSystemIcon::ThisPc] = false;
+    env.visible[DesktopSystemIcon::Network] = false;
+    const int beforeUndoRefresh = env.refreshCalls;
+    DesktopSysIconOps partialUndoOps{
+        .isVisibleOnDesktop = [&env](DesktopSystemIcon icon) { return env.visible[icon]; },
+        .setHidden =
+            [&env](DesktopSystemIcon icon, bool hidden) {
+                if (icon == DesktopSystemIcon::Network)
+                    return false;
+                env.visible[icon] = !hidden;
+                return true;
+            },
+        .refreshDesktop = [&env] { ++env.refreshCalls; },
+    };
+    const auto rem = ApplyDesktopSysIconsUndo({DesktopSystemIcon::Network, DesktopSystemIcon::ThisPc, DesktopSystemIcon::ThisPc}, partialUndoOps);
+    return Require(rem.size() == 1 && rem[0] == DesktopSystemIcon::Network, "undo retains only failed icon") &&
+           Require(env.visible[DesktopSystemIcon::ThisPc] && !env.visible[DesktopSystemIcon::Network], "undo restored This PC only") &&
+           Require(env.refreshCalls == beforeUndoRefresh + 1, "undo refreshes desktop once");
+}
+
 } // namespace
 
 int main()
 {
-    const bool ok = TestMetadataAndParsing() && TestShellIconsAndCidaExtraction();
+    const bool ok = TestMetadataAndParsing() && TestShellIconsAndCidaExtraction() && TestIsolatedRegistryVisibility() && TestSyncPerIconAndRefcounting() &&
+                    TestSyncFailureHandlingAndUndo();
     return ok ? 0 : 1;
 }

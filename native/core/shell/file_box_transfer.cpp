@@ -12,9 +12,59 @@
 #include <winrt/base.h>
 
 #include <atomic>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace atrium {
+
+struct ShellMoveRecord {
+    std::wstring src;
+    std::wstring targetPath;
+    bool isDir = false;
+};
+
+struct ShellNotifyEvent {
+    LONG eventId = 0;
+    UINT flags = 0;
+    std::wstring item1;
+    std::wstring item2;
+};
+
+// Coalesce fast-move shell notifications into buffered per-item events with one trailing non-blocking flush.
+// Per-item SHCNF_FLUSHNOWAIT storms and trailing SHCNE_UPDATEDIR resets interrupt Explorer's async IconHandler
+// extraction on Desktop shortcuts, leaving cold .url/.lnk icons stuck on class-default placeholders.
+std::vector<ShellNotifyEvent> PlanShellMoveNotifications(const std::vector<ShellMoveRecord>& moves)
+{
+    std::vector<ShellNotifyEvent> events;
+    events.reserve(moves.size() * 2 + 1);
+    for (const ShellMoveRecord& move : moves) {
+        if (move.src.empty() || move.targetPath.empty())
+            continue;
+        if (IsSamePath(ParentDirOfPath(move.src), ParentDirOfPath(move.targetPath))) {
+            events.push_back(ShellNotifyEvent{move.isDir ? SHCNE_RENAMEFOLDER : SHCNE_RENAMEITEM, SHCNF_PATHW, move.src, move.targetPath});
+            continue;
+        }
+        events.push_back(ShellNotifyEvent{move.isDir ? SHCNE_RMDIR : SHCNE_DELETE, SHCNF_PATHW, move.src, {}});
+        events.push_back(ShellNotifyEvent{move.isDir ? SHCNE_MKDIR : SHCNE_CREATE, SHCNF_PATHW, move.targetPath, {}});
+    }
+    if (!events.empty())
+        events.push_back(ShellNotifyEvent{0, SHCNF_FLUSHNOWAIT, {}, {}});
+    return events;
+}
+
+bool IsDesktopDirectoryPath(std::wstring_view dir, std::wstring_view userDesktop, std::wstring_view publicDesktop)
+{
+    if (dir.empty())
+        return false;
+    return (!userDesktop.empty() && IsSamePath(dir, userDesktop)) || (!publicDesktop.empty() && IsSamePath(dir, publicDesktop));
+}
+
+bool ShouldPreferShellMove(std::wstring_view srcPath, std::wstring_view destDir, std::wstring_view userDesktop, std::wstring_view publicDesktop)
+{
+    if (IsDesktopDirectoryPath(destDir, userDesktop, publicDesktop))
+        return true;
+    return !srcPath.empty() && IsDesktopDirectoryPath(ParentDirOfPath(srcPath), userDesktop, publicDesktop);
+}
 
 namespace {
 
@@ -99,30 +149,39 @@ struct ScopedComApt {
     }
 };
 
-winrt::com_ptr<IFileOperation> CreateShellFileOperation(bool forRecycle = false)
+enum class ShellOpKind { InteractiveTransfer, BackgroundMove, Recycle };
+
+winrt::com_ptr<IFileOperation> CreateShellFileOperation(ShellOpKind kind)
 {
     winrt::com_ptr<IFileOperation> op;
     if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(op.put()))))
         return {};
-    const DWORD flags = forRecycle ? (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_RECYCLEONDELETE) :
-                                     (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOF_SILENT | FOF_RENAMEONCOLLISION);
+    DWORD flags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_NOMINIMIZEBOX;
+    if (kind == ShellOpKind::Recycle) {
+        flags |= FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE;
+    } else {
+        flags |= FOF_NOCONFIRMMKDIR | FOF_RENAMEONCOLLISION;
+        if (kind == ShellOpKind::InteractiveTransfer)
+            flags |= FOF_ALLOWUNDO;
+    }
     if (FAILED(op->SetOperationFlags(flags)))
         return {};
     return op;
 }
 
-class CancelProgressSink : public winrt::implements<CancelProgressSink, IFileOperationProgressSink> {
+class TransferProgressSink : public winrt::implements<TransferProgressSink, IFileOperationProgressSink> {
 public:
-    explicit CancelProgressSink(const std::atomic<bool>* cancel) noexcept : cancel_(cancel) {}
+    TransferProgressSink(const std::atomic<bool>* cancel, std::unordered_map<std::wstring, std::wstring>* actualDests = nullptr) noexcept
+        : cancel_(cancel), actualDests_(actualDests) {}
 
     HRESULT __stdcall StartOperations() override { return CheckCancel(); }
     HRESULT __stdcall FinishOperations(HRESULT) override { return S_OK; }
     HRESULT __stdcall PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return CheckCancel(); }
     HRESULT __stdcall PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
     HRESULT __stdcall PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return CheckCancel(); }
-    HRESULT __stdcall PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT __stdcall PostMoveItem(DWORD, IShellItem* src, IShellItem*, LPCWSTR, HRESULT hr, IShellItem* dst) override { return RecordCreated(src, hr, dst); }
     HRESULT __stdcall PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return CheckCancel(); }
-    HRESULT __stdcall PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT __stdcall PostCopyItem(DWORD, IShellItem* src, IShellItem*, LPCWSTR, HRESULT hr, IShellItem* dst) override { return RecordCreated(src, hr, dst); }
     HRESULT __stdcall PreDeleteItem(DWORD, IShellItem*) override { return CheckCancel(); }
     HRESULT __stdcall PostDeleteItem(DWORD, IShellItem*, HRESULT, IShellItem*) override { return S_OK; }
     HRESULT __stdcall PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return CheckCancel(); }
@@ -135,49 +194,44 @@ public:
 private:
     HRESULT CheckCancel() const noexcept { return (cancel_ && cancel_->load(std::memory_order_relaxed)) ? COPYENGINE_E_USER_CANCELLED : S_OK; }
 
+    HRESULT RecordCreated(IShellItem* psiItem, HRESULT hrOp, IShellItem* psiNewlyCreated)
+    {
+        if (!actualDests_ || FAILED(hrOp) || !psiItem || !psiNewlyCreated)
+            return S_OK;
+        PWSTR srcRaw = nullptr, dstRaw = nullptr;
+        if (SUCCEEDED(psiItem->GetDisplayName(SIGDN_FILESYSPATH, &srcRaw)) && srcRaw &&
+            SUCCEEDED(psiNewlyCreated->GetDisplayName(SIGDN_FILESYSPATH, &dstRaw)) && dstRaw) {
+            (*actualDests_)[NormalizePathCompare(srcRaw)] = NormalizeBoxFolderPath(dstRaw);
+        }
+        CoTaskMemFree(srcRaw);
+        CoTaskMemFree(dstRaw);
+        return S_OK;
+    }
+
     const std::atomic<bool>* cancel_ = nullptr;
+    std::unordered_map<std::wstring, std::wstring>* actualDests_ = nullptr;
 };
 
-void NotifyShellMoved(const std::wstring& src, const std::wstring& targetPath, bool isDir)
+void FlushShellMoveNotifications(const std::vector<ShellMoveRecord>& moves)
 {
-    if (IsSamePath(ParentDirOfPath(src), ParentDirOfPath(targetPath))) {
-        SHChangeNotify(isDir ? SHCNE_RENAMEFOLDER : SHCNE_RENAMEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, src.c_str(), targetPath.c_str());
-        return;
-    }
-    SHChangeNotify(isDir ? SHCNE_RMDIR : SHCNE_DELETE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, src.c_str(), nullptr);
-    SHChangeNotify(isDir ? SHCNE_MKDIR : SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, targetPath.c_str(), nullptr);
-}
-
-void NotifyShellDirsUpdated(const std::vector<std::wstring>& dirs)
-{
-    const std::wstring userDesktop = UserDesktopDir();
-    const std::wstring publicDesktop = PublicDesktopDir();
-    bool touchedDesktop = false;
-    for (const std::wstring& dir : dirs) {
-        if (dir.empty())
-            continue;
-        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, dir.c_str(), nullptr);
-        if ((!userDesktop.empty() && IsSamePath(dir, userDesktop)) || (!publicDesktop.empty() && IsSamePath(dir, publicDesktop)))
-            touchedDesktop = true;
-    }
-    if (touchedDesktop) {
-        PIDLIST_ABSOLUTE desktopPidl = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_Desktop, 0, nullptr, &desktopPidl)) && desktopPidl) {
-            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, desktopPidl, nullptr);
-            CoTaskMemFree(desktopPidl);
-        }
+    const std::vector<ShellNotifyEvent> events = PlanShellMoveNotifications(moves);
+    for (const ShellNotifyEvent& ev : events) {
+        const wchar_t* item1 = ev.item1.empty() ? nullptr : ev.item1.c_str();
+        const wchar_t* item2 = ev.item2.empty() ? nullptr : ev.item2.c_str();
+        SHChangeNotify(ev.eventId, ev.flags, item1, item2);
     }
 }
 
 enum class FastMoveOutcome { Moved, FallbackShell, Locked, AccessDenied, Cancelled };
 
-FastMoveOutcome TryFastMove(const std::wstring& src, const std::wstring& targetPath, DWORD srcAttrs, const std::atomic<bool>* cancel)
+FastMoveOutcome TryFastMove(const std::wstring& src, const std::wstring& targetPath, DWORD srcAttrs, const std::atomic<bool>* cancel,
+                            std::vector<ShellMoveRecord>& movedOut)
 {
     if (cancel && cancel->load(std::memory_order_relaxed))
         return FastMoveOutcome::Cancelled;
     const bool isDir = (srcAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (MoveFileExW(src.c_str(), targetPath.c_str(), 0) != FALSE) {
-        NotifyShellMoved(src, targetPath, isDir);
+        movedOut.push_back(ShellMoveRecord{src, targetPath, isDir});
         return FastMoveOutcome::Moved;
     }
     const DWORD err = GetLastError();
@@ -188,7 +242,7 @@ FastMoveOutcome TryFastMove(const std::wstring& src, const std::wstring& targetP
     if (err == ERROR_NOT_SAME_DEVICE && !isDir && (srcAttrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
         DWORD crossErr = ERROR_SUCCESS;
         if (SafeAtomicCrossVolumeMoveFile(src, targetPath, cancel, &crossErr)) {
-            NotifyShellMoved(src, targetPath, false);
+            movedOut.push_back(ShellMoveRecord{src, targetPath, false});
             return FastMoveOutcome::Moved;
         }
         if (crossErr == ERROR_REQUEST_ABORTED || (cancel && cancel->load(std::memory_order_relaxed)))
@@ -212,33 +266,58 @@ struct PendingShellOp {
     std::wstring src;
     std::wstring targetPath;
     std::wstring targetName;
+    std::wstring finalPath;
+    DWORD srcAttrs = INVALID_FILE_ATTRIBUTES;
     bool copy = false;
     bool publicDesktopCopy = false;
+    bool allowFastFallback = false;
+    bool moved = false;
 };
 
 struct TransferContext {
     std::wstring cleanDest;
+    std::wstring userDesktop;
     std::wstring publicDesktop;
+    ShellOpKind shellOpKind = ShellOpKind::InteractiveTransfer;
+    bool forceShellInitFail = false;
     std::vector<PendingShellOp> shellBatch;
     std::vector<std::wstring> reserved;
     std::unordered_set<std::wstring> seenSources;
-    std::vector<std::wstring> notifyDirs;
-    std::unordered_set<std::wstring> seenNotifyDirs;
-
-    void RecordNotifyDir(const std::wstring& dir)
-    {
-        const std::wstring clean = NormalizeBoxFolderPath(dir);
-        if (!clean.empty() && seenNotifyDirs.insert(NormalizePathCompare(clean)).second)
-            notifyDirs.push_back(clean);
-    }
+    std::vector<ShellMoveRecord> fastMoves;
 };
+
+void RecordFastMoveFailure(FastMoveOutcome outcome, BoxTransferResult& result, bool* aborted = nullptr)
+{
+    ++result.failed;
+    if (outcome == FastMoveOutcome::Locked)
+        ++result.lockedFailed;
+    else if (outcome == FastMoveOutcome::AccessDenied)
+        ++result.accessDeniedFailed;
+    else if (outcome == FastMoveOutcome::Cancelled && aborted)
+        *aborted = true;
+}
+
+bool PrecheckShellMoveAccess(const std::wstring& src, BoxTransferResult& result)
+{
+    DWORD probeErr = ERROR_SUCCESS;
+    if (CanDeletePath(src, probeErr))
+        return true;
+    if (IsSharingLockError(probeErr)) {
+        RecordFastMoveFailure(FastMoveOutcome::Locked, result);
+        return false;
+    }
+    if (IsAccessDeniedError(probeErr)) {
+        RecordFastMoveFailure(FastMoveOutcome::AccessDenied, result);
+        return false;
+    }
+    return true;
+}
 
 void ProcessTransferSource(const std::wstring& rawSrc, bool copy, const std::atomic<bool>* cancel, TransferContext& ctx, BoxTransferResult& result,
                            bool& aborted)
 {
     if (cancel && cancel->load(std::memory_order_relaxed)) {
-        ++result.failed;
-        aborted = true;
+        RecordFastMoveFailure(FastMoveOutcome::Cancelled, result, &aborted);
         return;
     }
     const std::wstring src = NormalizeBoxFolderPath(rawSrc);
@@ -272,50 +351,60 @@ void ProcessTransferSource(const std::wstring& rawSrc, bool copy, const std::ato
         return;
     }
 
-    if (!itemCopy) {
-        const FastMoveOutcome outcome = TryFastMove(src, targetPath, srcAttrs, cancel);
+    const bool preferShell = !itemCopy && ShouldPreferShellMove(src, ctx.cleanDest, ctx.userDesktop, ctx.publicDesktop);
+    if (!itemCopy && !preferShell) {
+        const FastMoveOutcome outcome = TryFastMove(src, targetPath, srcAttrs, cancel, ctx.fastMoves);
         if (outcome == FastMoveOutcome::Moved) {
             ctx.reserved.push_back(targetPath);
             result.destPaths.push_back(targetPath);
             ++result.succeeded;
-            ctx.RecordNotifyDir(ParentDirOfPath(src));
-            ctx.RecordNotifyDir(ctx.cleanDest);
             return;
         }
-        if (outcome == FastMoveOutcome::Locked) {
-            ++result.failed;
-            ++result.lockedFailed;
+        if (outcome != FastMoveOutcome::FallbackShell) {
+            RecordFastMoveFailure(outcome, result, &aborted);
             return;
         }
-        if (outcome == FastMoveOutcome::AccessDenied) {
-            ++result.failed;
-            ++result.accessDeniedFailed;
-            return;
-        }
-        if (outcome == FastMoveOutcome::Cancelled) {
-            ++result.failed;
-            aborted = true;
-            return;
-        }
+    } else if (preferShell && !PrecheckShellMoveAccess(src, result)) {
+        return;
     }
 
     ctx.reserved.push_back(targetPath);
-    ctx.shellBatch.push_back(PendingShellOp{src, targetPath, FileNameOfPath(targetPath), itemCopy, publicDesktopCopy});
+    ctx.shellBatch.push_back(PendingShellOp{src, targetPath, FileNameOfPath(targetPath), {}, srcAttrs, itemCopy, publicDesktopCopy, preferShell, false});
 }
 
-void RecordShellBatchOutcomes(const std::vector<PendingShellOp>& queued, TransferContext& ctx, BoxTransferResult& result)
+void RunFastMoveFallback(PendingShellOp& item, const std::atomic<bool>* cancel, std::vector<ShellMoveRecord>& fastMoves, BoxTransferResult& result)
 {
-    for (const PendingShellOp& item : queued) {
-        const bool destReady = PathExists(item.targetPath);
+    if (!item.allowFastFallback || item.copy) {
+        ++result.failed;
+        return;
+    }
+    const FastMoveOutcome outcome = TryFastMove(item.src, item.targetPath, item.srcAttrs, cancel, fastMoves);
+    if (outcome == FastMoveOutcome::Moved) {
+        item.finalPath = item.targetPath;
+        item.moved = true;
+        result.destPaths.push_back(item.targetPath);
+        ++result.succeeded;
+        return;
+    }
+    RecordFastMoveFailure(outcome, result);
+}
+
+void RecordShellBatchOutcomes(std::vector<PendingShellOp>& batch, const std::vector<size_t>& queuedIndices,
+                              const std::unordered_map<std::wstring, std::wstring>& actualDests, BoxTransferResult& result)
+{
+    for (const size_t idx : queuedIndices) {
+        PendingShellOp& item = batch[idx];
+        const auto found = actualDests.find(NormalizePathCompare(item.src));
+        const std::wstring finalPath = (found != actualDests.end() && !found->second.empty()) ? found->second : item.targetPath;
+        const bool destReady = PathExists(finalPath);
         const bool srcGone = item.copy || !PathExists(item.src);
         if (destReady && srcGone) {
-            result.destPaths.push_back(item.targetPath);
+            item.finalPath = finalPath;
+            item.moved = true;
+            result.destPaths.push_back(finalPath);
             ++result.succeeded;
             if (item.publicDesktopCopy)
                 ++result.publicDesktopCopied;
-            if (!item.copy)
-                ctx.RecordNotifyDir(ParentDirOfPath(item.src));
-            ctx.RecordNotifyDir(ctx.cleanDest);
             continue;
         }
         ++result.failed;
@@ -333,44 +422,82 @@ void ExecuteShellTransferBatch(TransferContext& ctx, const std::atomic<bool>* ca
 {
     if (ctx.shellBatch.empty())
         return;
-    winrt::com_ptr<IShellItem> destItem;
-    const bool haveDestItem = SUCCEEDED(SHCreateItemFromParsingName(ctx.cleanDest.c_str(), nullptr, IID_PPV_ARGS(destItem.put()))) && destItem;
-    winrt::com_ptr<IFileOperation> op =
-        (!haveDestItem || (cancel && cancel->load(std::memory_order_relaxed))) ? winrt::com_ptr<IFileOperation>{} : CreateShellFileOperation();
-    if (!op) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) {
         result.failed += int(ctx.shellBatch.size());
         return;
     }
+    winrt::com_ptr<IShellItem> destItem;
+    const bool haveDestItem =
+        !ctx.forceShellInitFail && SUCCEEDED(SHCreateItemFromParsingName(ctx.cleanDest.c_str(), nullptr, IID_PPV_ARGS(destItem.put()))) && destItem;
+    winrt::com_ptr<IFileOperation> op = haveDestItem ? CreateShellFileOperation(ctx.shellOpKind) : winrt::com_ptr<IFileOperation>{};
+    if (!op) {
+        for (PendingShellOp& item : ctx.shellBatch)
+            RunFastMoveFallback(item, cancel, ctx.fastMoves, result);
+        return;
+    }
 
-    std::vector<PendingShellOp> queued;
-    queued.reserve(ctx.shellBatch.size());
-    for (const PendingShellOp& item : ctx.shellBatch) {
+    std::vector<size_t> queuedIndices;
+    queuedIndices.reserve(ctx.shellBatch.size());
+    for (size_t i = 0; i < ctx.shellBatch.size(); ++i) {
+        PendingShellOp& item = ctx.shellBatch[i];
         winrt::com_ptr<IShellItem> srcItem;
         if (FAILED(SHCreateItemFromParsingName(item.src.c_str(), nullptr, IID_PPV_ARGS(srcItem.put()))) || !srcItem) {
-            ++result.failed;
+            RunFastMoveFallback(item, cancel, ctx.fastMoves, result);
             continue;
         }
-        const HRESULT hrQueue = item.copy ? op->CopyItem(srcItem.get(), destItem.get(), item.targetName.c_str(), nullptr) :
-                                            op->MoveItem(srcItem.get(), destItem.get(), item.targetName.c_str(), nullptr);
+        const bool sameName = IsSamePath(item.targetName, FileNameOfPath(item.src));
+        const LPCWSTR newName = sameName ? nullptr : item.targetName.c_str();
+        const HRESULT hrQueue = item.copy ? op->CopyItem(srcItem.get(), destItem.get(), newName, nullptr) :
+                                            op->MoveItem(srcItem.get(), destItem.get(), newName, nullptr);
         if (FAILED(hrQueue)) {
-            ++result.failed;
+            RunFastMoveFallback(item, cancel, ctx.fastMoves, result);
             continue;
         }
-        queued.push_back(item);
+        queuedIndices.push_back(i);
     }
-    if (queued.empty())
+    if (queuedIndices.empty())
         return;
 
+    std::unordered_map<std::wstring, std::wstring> actualDests;
     DWORD cookie = 0;
-    bool advised = false;
-    if (cancel) {
-        auto sink = winrt::make_self<CancelProgressSink>(cancel);
-        advised = SUCCEEDED(op->Advise(sink.get(), &cookie));
-    }
+    auto sink = winrt::make_self<TransferProgressSink>(cancel, &actualDests);
+    const bool advised = SUCCEEDED(op->Advise(sink.get(), &cookie));
     (void)op->PerformOperations();
     if (advised)
         op->Unadvise(cookie);
-    RecordShellBatchOutcomes(queued, ctx, result);
+    RecordShellBatchOutcomes(ctx.shellBatch, queuedIndices, actualDests, result);
+}
+
+enum class BgMoveState { QueuedShell, MovedFast, Failed };
+
+BgMoveState StageBackgroundMove(const std::wstring& src, const std::wstring& targetPath, DWORD attrs, bool preferShell, TransferContext& ctx)
+{
+    if (targetPath.empty())
+        return BgMoveState::Failed;
+    if (preferShell) {
+        DWORD probeErr = ERROR_SUCCESS;
+        if (!CanDeletePath(src, probeErr) && (IsSharingLockError(probeErr) || IsAccessDeniedError(probeErr)))
+            return BgMoveState::Failed;
+        ctx.reserved.push_back(targetPath);
+        ctx.shellBatch.push_back(PendingShellOp{src, targetPath, FileNameOfPath(targetPath), {}, attrs, false, false, true, false});
+        return BgMoveState::QueuedShell;
+    }
+    if (TryFastMove(src, targetPath, attrs, nullptr, ctx.fastMoves) == FastMoveOutcome::Moved) {
+        ctx.reserved.push_back(targetPath);
+        return BgMoveState::MovedFast;
+    }
+    return BgMoveState::Failed;
+}
+
+void RunBackgroundShellBatch(TransferContext& ctx)
+{
+    if (!ctx.shellBatch.empty()) {
+        ScopedComApt com;
+        BoxTransferResult ignore;
+        ExecuteShellTransferBatch(ctx, nullptr, ignore);
+    }
+    if (!ctx.fastMoves.empty())
+        FlushShellMoveNotifications(ctx.fastMoves);
 }
 
 } // namespace
@@ -454,7 +581,9 @@ bool SafeAtomicCrossVolumeMoveFile(const std::wstring& src, const std::wstring& 
     return true;
 }
 
-BoxTransferResult TransferFilesToFolder(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool copy, const std::atomic<bool>* cancel)
+BoxTransferResult TransferFilesToFolderWithPolicy(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool copy,
+                                                  const std::atomic<bool>* cancel, std::wstring_view userDesktop, std::wstring_view publicDesktop,
+                                                  bool forceShellInitFail)
 {
     BoxTransferResult result;
     if (cancel && cancel->load(std::memory_order_relaxed))
@@ -466,9 +595,7 @@ BoxTransferResult TransferFilesToFolder(const std::vector<std::wstring>& sources
     }
 
     ScopedComApt com;
-    TransferContext ctx;
-    ctx.cleanDest = cleanDest;
-    ctx.publicDesktop = PublicDesktopDir();
+    TransferContext ctx{cleanDest, std::wstring(userDesktop), std::wstring(publicDesktop), ShellOpKind::InteractiveTransfer, forceShellInitFail};
 
     bool aborted = false;
     for (const std::wstring& rawSrc : sources) {
@@ -478,9 +605,14 @@ BoxTransferResult TransferFilesToFolder(const std::vector<std::wstring>& sources
     }
     ExecuteShellTransferBatch(ctx, cancel, result);
 
-    if (!ctx.notifyDirs.empty())
-        NotifyShellDirsUpdated(ctx.notifyDirs);
+    if (!ctx.fastMoves.empty())
+        FlushShellMoveNotifications(ctx.fastMoves);
     return result;
+}
+
+BoxTransferResult TransferFilesToFolder(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool copy, const std::atomic<bool>* cancel)
+{
+    return TransferFilesToFolderWithPolicy(sources, destDir, copy, cancel, UserDesktopDir(), PublicDesktopDir(), false);
 }
 
 bool RecycleFile(const std::wstring& path, const std::atomic<bool>* cancel)
@@ -492,14 +624,14 @@ bool RecycleFile(const std::wstring& path, const std::atomic<bool>* cancel)
         return false;
     ScopedComApt com;
     winrt::com_ptr<IShellItem> item;
-    winrt::com_ptr<IFileOperation> op = CreateShellFileOperation(true);
+    winrt::com_ptr<IFileOperation> op = CreateShellFileOperation(ShellOpKind::Recycle);
     if (!op || FAILED(SHCreateItemFromParsingName(clean.c_str(), nullptr, IID_PPV_ARGS(item.put()))) || !item)
         return false;
 
     DWORD cookie = 0;
     bool advised = false;
     if (cancel) {
-        auto sink = winrt::make_self<CancelProgressSink>(cancel);
+        auto sink = winrt::make_self<TransferProgressSink>(cancel);
         advised = SUCCEEDED(op->Advise(sink.get(), &cookie));
     }
     const HRESULT hrQueue = op->DeleteItem(item.get(), nullptr);
@@ -547,15 +679,18 @@ BoxTransferResult ReturnNamedFilesToDesktop(const std::wstring& folder, const st
     return res;
 }
 
-BoxStashResult StashNamedFilesToDesktop(const std::wstring& folder, const std::vector<std::wstring>& names, const std::wstring& desktopOverride)
+BoxStashResult StashNamedFilesToDesktopWithPolicy(const std::wstring& folder, const std::vector<std::wstring>& names, const std::wstring& desktopOverride,
+                                                  std::wstring_view userDesktop, std::wstring_view publicDesktop, bool forceShellInitFail)
 {
     BoxStashResult res;
     std::wstring cleanFolder, desktop;
     if (!ResolveBoxAndDesktop(folder, desktopOverride, cleanFolder, desktop) || names.empty() || !EnsureDirectoryTree(desktop))
         return res;
 
-    std::vector<std::wstring> reserved;
+    TransferContext ctx{desktop, {}, {}, ShellOpKind::BackgroundMove, forceShellInitFail};
+    const bool preferShell = IsDesktopDirectoryPath(desktop, userDesktop, publicDesktop) || IsDesktopDirectoryPath(cleanFolder, userDesktop, publicDesktop);
     std::unordered_set<std::wstring> seen;
+    std::vector<std::wstring> pendingOrigNames;
     for (const std::wstring& name : names) {
         if (!IsSafeFileNameSegment(name) || !seen.insert(FoldCase(name)).second)
             continue;
@@ -563,18 +698,30 @@ BoxStashResult StashNamedFilesToDesktop(const std::wstring& folder, const std::v
         const DWORD attrs = GetFileAttributesW(src.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES)
             continue;
-        const std::wstring targetPath = UniqueChildPath(desktop, name, &reserved);
-        if (!targetPath.empty() && TryFastMove(src, targetPath, attrs, nullptr) == FastMoveOutcome::Moved) {
-            reserved.push_back(targetPath);
+        const std::wstring targetPath = UniqueChildPath(desktop, name, &ctx.reserved);
+        const BgMoveState st = StageBackgroundMove(src, targetPath, attrs, preferShell, ctx);
+        if (st == BgMoveState::QueuedShell)
+            pendingOrigNames.push_back(name);
+        else if (st == BgMoveState::MovedFast) {
             res.items.push_back(StashedBoxItem{FileNameOfPath(targetPath), name});
             ++res.moved;
-        } else {
+        } else
             ++res.skipped;
-        }
     }
-    if (res.moved > 0)
-        NotifyShellDirsUpdated({cleanFolder, desktop});
+    RunBackgroundShellBatch(ctx);
+    for (size_t i = 0; i < ctx.shellBatch.size(); ++i) {
+        if (ctx.shellBatch[i].moved) {
+            res.items.push_back(StashedBoxItem{FileNameOfPath(ctx.shellBatch[i].finalPath), pendingOrigNames[i]});
+            ++res.moved;
+        } else
+            ++res.skipped;
+    }
     return res;
+}
+
+BoxStashResult StashNamedFilesToDesktop(const std::wstring& folder, const std::vector<std::wstring>& names, const std::wstring& desktopOverride)
+{
+    return StashNamedFilesToDesktopWithPolicy(folder, names, desktopOverride, UserDesktopDir(), PublicDesktopDir(), false);
 }
 
 BoxStashResult StashFolderFilesToDesktop(const std::wstring& folder, const std::wstring& desktopOverride)
@@ -586,7 +733,9 @@ BoxStashResult StashFolderFilesToDesktop(const std::wstring& folder, const std::
     return StashNamedFilesToDesktop(cleanFolder, names, desktopOverride);
 }
 
-BoxRestoreResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const std::vector<StashedBoxItem>& items, const std::wstring& desktopOverride)
+BoxRestoreResult RestoreBoxFilesFromDesktopWithPolicy(const std::wstring& folder, const std::vector<StashedBoxItem>& items,
+                                                      const std::wstring& desktopOverride, std::wstring_view userDesktop, std::wstring_view publicDesktop,
+                                                      bool forceShellInitFail)
 {
     BoxRestoreResult res;
     std::wstring cleanFolder, desktop;
@@ -595,8 +744,10 @@ BoxRestoreResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const st
         return res;
     }
 
-    std::vector<std::wstring> reserved;
+    TransferContext ctx{cleanFolder, {}, {}, ShellOpKind::BackgroundMove, forceShellInitFail};
+    const bool preferShell = IsDesktopDirectoryPath(desktop, userDesktop, publicDesktop) || IsDesktopDirectoryPath(cleanFolder, userDesktop, publicDesktop);
     std::unordered_set<std::wstring> seenDesktop;
+    std::vector<StashedBoxItem> pendingItems;
     for (const StashedBoxItem& item : items) {
         if (!IsSafeFileNameSegment(item.desktopName) || !IsSafeFileNameSegment(item.boxName) || !seenDesktop.insert(FoldCase(item.desktopName)).second)
             continue;
@@ -604,14 +755,12 @@ BoxRestoreResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const st
         const DWORD attrs = GetFileAttributesW(src.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES)
             continue;
-        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && IsSubPathOrEqual(cleanFolder, src)) {
-            ++res.failed;
-            res.remainingItems.push_back(item);
-            continue;
-        }
-        const std::wstring targetPath = UniqueChildPath(cleanFolder, item.boxName, &reserved);
-        if (!targetPath.empty() && TryFastMove(src, targetPath, attrs, nullptr) == FastMoveOutcome::Moved) {
-            reserved.push_back(targetPath);
+        const bool badTree = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && IsSubPathOrEqual(cleanFolder, src);
+        const std::wstring targetPath = badTree ? std::wstring{} : UniqueChildPath(cleanFolder, item.boxName, &ctx.reserved);
+        const BgMoveState st = StageBackgroundMove(src, targetPath, attrs, preferShell, ctx);
+        if (st == BgMoveState::QueuedShell)
+            pendingItems.push_back(item);
+        else if (st == BgMoveState::MovedFast) {
             res.destPaths.push_back(targetPath);
             ++res.succeeded;
         } else {
@@ -619,9 +768,22 @@ BoxRestoreResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const st
             res.remainingItems.push_back(item);
         }
     }
-    if (res.succeeded > 0)
-        NotifyShellDirsUpdated({desktop, cleanFolder});
+    RunBackgroundShellBatch(ctx);
+    for (size_t i = 0; i < ctx.shellBatch.size(); ++i) {
+        if (ctx.shellBatch[i].moved) {
+            res.destPaths.push_back(ctx.shellBatch[i].finalPath);
+            ++res.succeeded;
+        } else {
+            ++res.failed;
+            res.remainingItems.push_back(pendingItems[i]);
+        }
+    }
     return res;
+}
+
+BoxRestoreResult RestoreBoxFilesFromDesktop(const std::wstring& folder, const std::vector<StashedBoxItem>& items, const std::wstring& desktopOverride)
+{
+    return RestoreBoxFilesFromDesktopWithPolicy(folder, items, desktopOverride, UserDesktopDir(), PublicDesktopDir(), false);
 }
 
 } // namespace atrium

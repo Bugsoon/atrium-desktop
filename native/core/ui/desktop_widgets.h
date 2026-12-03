@@ -28,6 +28,47 @@ namespace atrium {
 
 struct WidgetStackPlan;
 
+// Tracks active FileBox background file ops so Desktop system-icon refreshes
+// (SHCNE_UPDATEDIR + IShellView::Refresh) never race with in-flight Desktop moves.
+class DesktopSysIconSyncGate {
+public:
+    void OnFileOpQueued() { ++activeFileOps_; }
+
+    bool RequestSync()
+    {
+        if (activeFileOps_ > 0) {
+            pendingSync_ = true;
+            return false;
+        }
+        pendingSync_ = false;
+        return true;
+    }
+
+    bool OnFileOpFinished()
+    {
+        if (activeFileOps_ > 0)
+            --activeFileOps_;
+        if (activeFileOps_ == 0 && pendingSync_) {
+            pendingSync_ = false;
+            return true;
+        }
+        return false;
+    }
+
+    void Reset()
+    {
+        activeFileOps_ = 0;
+        pendingSync_ = false;
+    }
+
+    int ActiveFileOps() const { return activeFileOps_; }
+    bool PendingSync() const { return pendingSync_; }
+
+private:
+    int activeFileOps_ = 0;
+    bool pendingSync_ = false;
+};
+
 class DesktopWidgets {
 public:
     explicit DesktopWidgets(HINSTANCE instance);
@@ -63,6 +104,7 @@ public:
     std::function<void()> onAddWidgets;  // "添加小组件…": the settings app's widget gallery
     std::function<void()> onStatusRequest;
     std::function<void(const std::wstring& title, const std::wstring& body)> onNotice;
+    std::function<void(const std::vector<DesktopSystemIcon>&)> onSyncDesktopSystemIcons;
     GlassMenu* menu = nullptr;           // a widget's menu (main's)
 
 private:
@@ -197,6 +239,8 @@ private:
     void AddSystemIconsToBox(Widget& w, const std::vector<DesktopSystemIcon>& icons);
     void RemoveSystemIconFromBox(Widget& w, DesktopSystemIcon icon);
     void MoveSystemIconToBox(Widget& from, Widget& to, DesktopSystemIcon icon);
+    void RequestDesktopSysIconSync();
+    void SyncDesktopSystemIcons() const;
     void ShowSystemIconPicker(Widget& w, POINT screenPt);
     void QueueEmptyRecycleBin(Widget& w);
     void NotifyTransferSummary(const BoxTransferResult& res, bool isReturnOp);
@@ -207,6 +251,7 @@ private:
         void* widget = nullptr;
         void* refreshSource = nullptr;
         unsigned gen = 0;
+        unsigned epoch = 0;
         std::wstring folder;
         std::vector<std::wstring> folders;
         BoxSortMode sort = BoxSortMode::Name;
@@ -271,6 +316,8 @@ private:
     bool oleReady_ = false;
     bool drawerAutoAlign_ = true;
     unsigned filesGen_ = 0;
+    unsigned fileOpEpoch_ = 0;
+    DesktopSysIconSyncGate sysIconSyncGate_;
     std::mutex fileMu_;
     std::condition_variable fileCv_;
     std::deque<FileJob> fileJobs_;

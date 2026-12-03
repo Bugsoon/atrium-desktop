@@ -133,7 +133,7 @@ void ApplyDesktopAndSystemSettings(const Settings& s)
         g_app.chrome->SetTaskbarClear(s.hideTaskbarKeepWindow);
         g_app.chrome->SetTaskbarHidden(s.bar && s.hideTaskbar);
         g_app.chrome->SetBannersHidden(s.bar && s.hideBanners);
-        if ((s.bar && (s.hideTaskbar || s.hideBanners)) || s.trayHost)
+        if ((s.bar && (s.hideTaskbar || s.hideBanners)) || s.trayHost || g_app.chrome->HasGuardedChanges())
             EnsureGuard(g_app.guard);
     }
 }

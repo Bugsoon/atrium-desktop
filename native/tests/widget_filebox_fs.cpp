@@ -1,5 +1,6 @@
 #include "shell/file_box_fs.h"
 
+#include <shlobj.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -12,6 +13,33 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+namespace atrium {
+
+struct ShellMoveRecord {
+    std::wstring src;
+    std::wstring targetPath;
+    bool isDir = false;
+};
+
+struct ShellNotifyEvent {
+    LONG eventId = 0;
+    UINT flags = 0;
+    std::wstring item1;
+    std::wstring item2;
+};
+
+std::vector<ShellNotifyEvent> PlanShellMoveNotifications(const std::vector<ShellMoveRecord>& moves);
+BoxTransferResult TransferFilesToFolderWithPolicy(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool copy,
+                                                  const std::atomic<bool>* cancel, std::wstring_view userDesktop, std::wstring_view publicDesktop,
+                                                  bool forceShellInitFail);
+BoxStashResult StashNamedFilesToDesktopWithPolicy(const std::wstring& folder, const std::vector<std::wstring>& names, const std::wstring& desktopOverride,
+                                                  std::wstring_view userDesktop, std::wstring_view publicDesktop, bool forceShellInitFail);
+BoxRestoreResult RestoreBoxFilesFromDesktopWithPolicy(const std::wstring& folder, const std::vector<StashedBoxItem>& items,
+                                                      const std::wstring& desktopOverride, std::wstring_view userDesktop, std::wstring_view publicDesktop,
+                                                      bool forceShellInitFail);
+
+} // namespace atrium
 
 using namespace atrium;
 
@@ -456,11 +484,235 @@ bool TestHiddenFilesSyncDomainsAndLockedRestore()
                    "RestoreBoxFilesFromDesktop keeps locked items in remainingItems for retry");
 }
 
+bool TestShellMoveNotificationPlanning()
+{
+    if (!Require(PlanShellMoveNotifications({}).empty(), "empty move batch emits no shell notifications") ||
+        !Require(PlanShellMoveNotifications({ShellMoveRecord{L"", L"D:\\Desktop\\A.url", false}, ShellMoveRecord{L"D:\\Box\\A.url", L"", false}}).empty(),
+                 "malformed empty paths emit no shell notifications")) {
+        return false;
+    }
+
+    std::vector<ShellMoveRecord> desktopBatch;
+    for (int i = 0; i < 15; ++i) {
+        const std::wstring ext = (i % 3 == 0) ? L".lnk" : L".url";
+        const std::wstring name = L"Game" + std::to_wstring(i) + ext;
+        desktopBatch.push_back(ShellMoveRecord{L"D:\\Atrium Boxes\\Games\\" + name, L"D:\\Desktop\\" + name, false});
+    }
+    desktopBatch.push_back(ShellMoveRecord{L"D:\\Atrium Boxes\\Games\\Saves", L"D:\\Desktop\\Saves", true});
+
+    const std::vector<ShellNotifyEvent> events = PlanShellMoveNotifications(desktopBatch);
+    if (!Require(events.size() == desktopBatch.size() * 2 + 1, "batch plan emits delete+create per move plus one trailing flush"))
+        return false;
+
+    int flushCount = 0;
+    int updateDirCount = 0;
+    for (size_t i = 0; i + 1 < events.size(); ++i) {
+        const ShellNotifyEvent& ev = events[i];
+        if ((ev.flags & (SHCNF_FLUSH | SHCNF_FLUSHNOWAIT)) != 0)
+            ++flushCount;
+        if (ev.eventId == SHCNE_UPDATEDIR)
+            ++updateDirCount;
+        if (!Require(ev.flags == SHCNF_PATHW, "per-item notification uses buffered SHCNF_PATHW without per-item flush"))
+            return false;
+    }
+    const ShellNotifyEvent& tail = events.back();
+    if (!Require(flushCount == 0 && updateDirCount == 0, "batch plan avoids per-item flushes and redundant SHCNE_UPDATEDIR") ||
+        !Require(tail.eventId == 0 && tail.flags == SHCNF_FLUSHNOWAIT && tail.item1.empty() && tail.item2.empty(),
+                 "batch plan ends with a single non-blocking SHChangeNotify flush")) {
+        return false;
+    }
+
+    const size_t dirIdx = 15 * 2;
+    if (!Require(events[0].eventId == SHCNE_DELETE && events[0].item1 == L"D:\\Atrium Boxes\\Games\\Game0.lnk" && events[0].item2.empty(),
+                 "file move emits SHCNE_DELETE for source") ||
+        !Require(events[1].eventId == SHCNE_CREATE && events[1].item1 == L"D:\\Desktop\\Game0.lnk" && events[1].item2.empty(),
+                 "file move emits SHCNE_CREATE for destination") ||
+        !Require(events[dirIdx].eventId == SHCNE_RMDIR && events[dirIdx].item1 == L"D:\\Atrium Boxes\\Games\\Saves",
+                 "directory move emits SHCNE_RMDIR for source") ||
+        !Require(events[dirIdx + 1].eventId == SHCNE_MKDIR && events[dirIdx + 1].item1 == L"D:\\Desktop\\Saves",
+                 "directory move emits SHCNE_MKDIR for destination")) {
+        return false;
+    }
+
+    const std::vector<ShellNotifyEvent> renameEvents = PlanShellMoveNotifications({
+        ShellMoveRecord{L"D:\\Desktop\\Old.url", L"D:\\Desktop\\New.url", false},
+        ShellMoveRecord{L"D:\\Desktop\\OldDir", L"D:\\Desktop\\NewDir", true},
+    });
+    if (!Require(renameEvents.size() == 3, "same-parent renames emit one rename event each plus one trailing flush") ||
+        !Require(renameEvents[0].eventId == SHCNE_RENAMEITEM && renameEvents[0].flags == SHCNF_PATHW && renameEvents[0].item1 == L"D:\\Desktop\\Old.url" &&
+                     renameEvents[0].item2 == L"D:\\Desktop\\New.url",
+                 "same-parent file move emits buffered SHCNE_RENAMEITEM") ||
+        !Require(renameEvents[1].eventId == SHCNE_RENAMEFOLDER && renameEvents[1].flags == SHCNF_PATHW && renameEvents[1].item1 == L"D:\\Desktop\\OldDir" &&
+                     renameEvents[1].item2 == L"D:\\Desktop\\NewDir",
+                 "same-parent directory move emits buffered SHCNE_RENAMEFOLDER")) {
+        return false;
+    }
+    return Require(renameEvents[2].eventId == 0 && renameEvents[2].flags == SHCNF_FLUSHNOWAIT, "rename batch ends with one flush");
+}
+
+bool TestBatchShortcutReturnToDesktop()
+{
+    TempDirGuard tmp(L"atrium_filebox_batch_return_test");
+    const std::filesystem::path boxDir = tmp.root / L"Atrium Boxes\\Games";
+    const std::filesystem::path fakeDesktop = tmp.root / L"Desktop";
+    EnsureDirectoryTree(boxDir.wstring());
+    EnsureDirectoryTree(fakeDesktop.wstring());
+    for (int i = 0; i < 15; ++i) {
+        const std::wstring name = L"Title" + std::to_wstring(i) + ((i % 2 == 0) ? L".url" : L".txt");
+        WriteSampleFile(boxDir / name, "[InternetShortcut]\r\nURL=steam://rungameid/" + std::to_string(1000 + i) + "\r\n");
+    }
+    EnsureDirectoryTree((boxDir / L"SubPack").wstring());
+    WriteSampleFile(boxDir / L"SubPack\\meta.txt", "pack");
+
+    const BoxTransferResult ret = ReturnFolderFilesToDesktop(boxDir.wstring(), fakeDesktop.wstring(), true);
+    if (!Require(ret.succeeded == 16 && ret.failed == 0 && !std::filesystem::exists(boxDir) && std::filesystem::exists(fakeDesktop / L"SubPack\\meta.txt"),
+                 "16-item same-volume ReturnFolderFilesToDesktop moves all shortcuts and folder cleanly")) {
+        return false;
+    }
+    for (int i = 0; i < 15; ++i) {
+        const std::wstring name = L"Title" + std::to_wstring(i) + ((i % 2 == 0) ? L".url" : L".txt");
+        if (!Require(std::filesystem::exists(fakeDesktop / name), "returned shortcut exists on target desktop"))
+            return false;
+    }
+    return true;
+}
+
+bool TestDesktopTransferPolicyRules()
+{
+    const std::wstring userDesk = L"D:\\Desktop";
+    const std::wstring pubDesk = L"C:\\Users\\Public\\Desktop";
+    return Require(IsDesktopDirectoryPath(L"D:\\Desktop", userDesk, pubDesk), "exact user desktop path matches") &&
+           Require(IsDesktopDirectoryPath(L"d:/desktop\\", userDesk, pubDesk), "desktop path match normalizes case and trailing slash") &&
+           Require(IsDesktopDirectoryPath(L"C:\\Users\\Public\\Desktop", userDesk, pubDesk), "public desktop path matches") &&
+           Require(!IsDesktopDirectoryPath(L"D:\\Desktop\\Sub", userDesk, pubDesk), "subfolder of desktop is not desktop root") &&
+           Require(!IsDesktopDirectoryPath(L"", userDesk, pubDesk), "empty path is not desktop") &&
+           Require(ShouldPreferShellMove(L"D:\\Atrium Boxes\\Sys\\Recuva.lnk", L"D:\\Desktop", userDesk, pubDesk),
+                   "returning file onto user desktop prefers IFileOperation") &&
+           Require(ShouldPreferShellMove(L"D:\\Desktop\\Recuva.lnk", L"D:\\Atrium Boxes\\Sys", userDesk, pubDesk),
+                   "moving direct user desktop file into box prefers IFileOperation") &&
+           Require(ShouldPreferShellMove(L"D:\\Desktop\\MyFolder", L"D:\\Atrium Boxes\\Sys", userDesk, pubDesk),
+                   "moving direct user desktop folder into box prefers IFileOperation") &&
+           Require(ShouldPreferShellMove(L"C:\\Users\\Public\\Desktop\\Steam.lnk", L"D:\\Atrium Boxes\\Games", userDesk, pubDesk),
+                   "moving public desktop item prefers IFileOperation") &&
+           Require(!ShouldPreferShellMove(L"D:\\Desktop\\Sub\\Leaf.lnk", L"D:\\Atrium Boxes\\Sys", userDesk, pubDesk),
+                   "moving nested file under desktop subfolder uses fast move") &&
+           Require(!ShouldPreferShellMove(L"D:\\Atrium Boxes\\A\\App.lnk", L"D:\\Atrium Boxes\\B", userDesk, pubDesk),
+                   "box-to-box non-desktop transfer uses fast move");
+}
+
+bool TestDesktopShellBatchAndFallback()
+{
+    TempDirGuard tmp(L"atrium_filebox_desktop_shell_test");
+    const std::filesystem::path fakeDesktop = tmp.root / L"Desktop";
+    const std::filesystem::path boxDir = tmp.root / L"Atrium Boxes\\Sys";
+    EnsureDirectoryTree(fakeDesktop.wstring());
+    EnsureDirectoryTree(boxDir.wstring());
+
+    // Return batch to fakeDesktop via IFileOperation: .lnk, .url, read-only, hidden, folder, collisions, and locked sibling.
+    WriteSampleFile(fakeDesktop / L"Collide.lnk", "existing-lnk");
+    WriteSampleFile(fakeDesktop / L"Collide.url", "[InternetShortcut]\r\nURL=https://old.example\r\n");
+    WriteSampleFile(fakeDesktop / L"Report.pdf", "existing-upper");
+
+    const std::filesystem::path srcLnk = boxDir / L"Tool.lnk";
+    const std::filesystem::path srcUrl = boxDir / L"Game.url";
+    const std::filesystem::path srcColLnk = boxDir / L"Collide.lnk";
+    const std::filesystem::path srcColUrl = boxDir / L"Collide.url";
+    const std::filesystem::path srcCase = boxDir / L"report.pdf";
+    const std::filesystem::path srcRo = boxDir / L"ReadOnly.txt";
+    const std::filesystem::path srcHid = boxDir / L"Hidden.env";
+    const std::filesystem::path srcLocked = boxDir / L"Locked.bin";
+    const std::filesystem::path srcSub = boxDir / L"PackDir";
+    WriteSampleFile(srcLnk, "lnk-bytes");
+    WriteSampleFile(srcUrl, "[InternetShortcut]\r\nURL=steam://rungameid/10\r\n");
+    WriteSampleFile(srcColLnk, "incoming-lnk");
+    WriteSampleFile(srcColUrl, "[InternetShortcut]\r\nURL=https://new.example\r\n");
+    WriteSampleFile(srcCase, "incoming-lower");
+    WriteSampleFile(srcRo, "ro-data");
+    SetFileAttributesW(srcRo.c_str(), FILE_ATTRIBUTE_READONLY);
+    WriteSampleFile(srcHid, "secret");
+    SetFileAttributesW(srcHid.c_str(), FILE_ATTRIBUTE_HIDDEN);
+    WriteSampleFile(srcLocked, "locked");
+    EnsureDirectoryTree((srcSub / L"Inner").wstring());
+    WriteSampleFile(srcSub / L"Inner\\Leaf.txt", "leaf");
+
+    HANDLE lockH = CreateFileW(srcLocked.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!Require(lockH != INVALID_HANDLE_VALUE, "lock file for desktop IFileOperation test"))
+        return false;
+
+    const BoxTransferResult ret = TransferFilesToFolderWithPolicy(
+        {srcLnk.wstring(), srcUrl.wstring(), srcColLnk.wstring(), srcColUrl.wstring(), srcCase.wstring(), srcRo.wstring(), srcHid.wstring(),
+         srcLocked.wstring(), srcSub.wstring()},
+        fakeDesktop.wstring(), false, nullptr, fakeDesktop.wstring(), L"", false);
+    CloseHandle(lockH);
+    SetFileAttributesW((fakeDesktop / L"ReadOnly.txt").c_str(), FILE_ATTRIBUTE_NORMAL);
+
+    if (!Require(ret.succeeded == 8 && ret.failed == 1 && ret.lockedFailed == 1 && ret.destPaths.size() == 8,
+                 "desktop IFileOperation batch moves 8 valid items and isolates 1 locked item") ||
+        !Require(std::filesystem::exists(fakeDesktop / L"Tool.lnk") && !std::filesystem::exists(fakeDesktop / L"Tool.lnk.lnk") &&
+                     std::filesystem::exists(fakeDesktop / L"Game.url") && !std::filesystem::exists(fakeDesktop / L"Game.url.url"),
+                 "IFileOperation preserves exact .lnk and .url filenames without double extension") ||
+        !Require(std::filesystem::exists(fakeDesktop / L"Collide (2).lnk") && std::filesystem::exists(fakeDesktop / L"Collide (2).url") &&
+                     std::filesystem::exists(fakeDesktop / L"report (2).pdf") && std::filesystem::exists(fakeDesktop / L"ReadOnly.txt") &&
+                     std::filesystem::exists(fakeDesktop / L"Hidden.env") && std::filesystem::exists(fakeDesktop / L"PackDir\\Inner\\Leaf.txt"),
+                 "IFileOperation handles .lnk/.url/case collisions, read-only, hidden, and folder moves") ||
+        !Require(std::filesystem::exists(srcLocked) && !std::filesystem::exists(fakeDesktop / L"Locked.bin"),
+                 "locked item remains untouched at source during desktop IFileOperation batch")) {
+        return false;
+    }
+
+    // Move FROM fakeDesktop into boxDir via IFileOperation.
+    const BoxTransferResult intoBox = TransferFilesToFolderWithPolicy({(fakeDesktop / L"Tool.lnk").wstring()}, boxDir.wstring(), false, nullptr,
+                                                                      fakeDesktop.wstring(), L"", false);
+    if (!Require(intoBox.succeeded == 1 && intoBox.failed == 0 && !std::filesystem::exists(fakeDesktop / L"Tool.lnk") && std::filesystem::exists(srcLnk),
+                 "moving item off desktop into box succeeds via IFileOperation")) {
+        return false;
+    }
+
+    // Verify fallback to TryFastMove when COM/IFileOperation fails to initialize.
+    const std::filesystem::path fbSrc = boxDir / L"Fallback.lnk";
+    WriteSampleFile(fbSrc, "fallback-bytes");
+    const BoxTransferResult fbRes =
+        TransferFilesToFolderWithPolicy({fbSrc.wstring()}, fakeDesktop.wstring(), false, nullptr, fakeDesktop.wstring(), L"", true);
+    if (!Require(fbRes.succeeded == 1 && fbRes.failed == 0 && !std::filesystem::exists(fbSrc) && std::filesystem::exists(fakeDesktop / L"Fallback.lnk"),
+                 "desktop transfer falls back to TryFastMove when IFileOperation init fails")) {
+        return false;
+    }
+
+    // Verify exit-stash and startup-restore via IFileOperation (and init-failure fallback).
+    const std::filesystem::path stashBox = tmp.root / L"Atrium Boxes\\StashShell";
+    EnsureDirectoryTree(stashBox.wstring());
+    WriteSampleFile(stashBox / L"Collide.lnk", "box-collide");
+    WriteSampleFile(stashBox / L"Unique.url", "[InternetShortcut]\r\nURL=https://unique.example\r\n");
+    const BoxStashResult stashed = StashNamedFilesToDesktopWithPolicy(stashBox.wstring(), {L"Collide.lnk", L"Unique.url"}, fakeDesktop.wstring(),
+                                                                      fakeDesktop.wstring(), L"", false);
+    if (!Require(stashed.moved == 2 && stashed.skipped == 0 && std::filesystem::exists(fakeDesktop / L"Collide (3).lnk") &&
+                     std::filesystem::exists(fakeDesktop / L"Unique.url"),
+                 "desktop-policy StashNamedFilesToDesktop moves shortcuts via IFileOperation with collision rename")) {
+        return false;
+    }
+    const BoxRestoreResult restored =
+        RestoreBoxFilesFromDesktopWithPolicy(stashBox.wstring(), stashed.items, fakeDesktop.wstring(), fakeDesktop.wstring(), L"", false);
+    if (!Require(restored.succeeded == 2 && restored.failed == 0 && restored.remainingItems.empty() && std::filesystem::exists(stashBox / L"Collide.lnk") &&
+                     std::filesystem::exists(stashBox / L"Unique.url") && !std::filesystem::exists(fakeDesktop / L"Collide (3).lnk"),
+                 "desktop-policy RestoreBoxFilesFromDesktop restores shortcuts to original box names via IFileOperation")) {
+        return false;
+    }
+
+    const BoxStashResult stashFb =
+        StashNamedFilesToDesktopWithPolicy(stashBox.wstring(), {L"Unique.url"}, fakeDesktop.wstring(), fakeDesktop.wstring(), L"", true);
+    const BoxRestoreResult restoreFb =
+        RestoreBoxFilesFromDesktopWithPolicy(stashBox.wstring(), stashFb.items, fakeDesktop.wstring(), fakeDesktop.wstring(), L"", true);
+    return Require(stashFb.moved == 1 && restoreFb.succeeded == 1 && std::filesystem::exists(stashBox / L"Unique.url"),
+                   "desktop-policy stash and restore fall back to TryFastMove when IFileOperation init fails");
+}
+
 } // namespace
 
 int main()
 {
     const bool ok = TestBoxFolderNamingAndTransfers() && TestBatchTransfersAndRootResolution() && TestFileBoxWatch() && TestStashAndRestoreDesktop() &&
-                    TestFlatPoolAndSafeDirCleanup() && TestLockedFilesAndAtomicCrossMove() && TestHiddenFilesSyncDomainsAndLockedRestore();
+                    TestFlatPoolAndSafeDirCleanup() && TestLockedFilesAndAtomicCrossMove() && TestHiddenFilesSyncDomainsAndLockedRestore() &&
+                    TestShellMoveNotificationPlanning() && TestBatchShortcutReturnToDesktop() && TestDesktopTransferPolicyRules() &&
+                    TestDesktopShellBatchAndFallback();
     return ok ? 0 : 1;
 }

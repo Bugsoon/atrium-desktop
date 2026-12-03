@@ -364,6 +364,8 @@ bool HandleHostTimer(HWND h, WPARAM w)
         if (g_app.guard && WaitForSingleObject(g_app.guard, 0) == WAIT_OBJECT_0) {
             Log(L"guard: it went away; started again");
             EnsureGuard(g_app.guard);
+        } else if (!g_app.guard && g_app.chrome && g_app.chrome->HasGuardedChanges()) {
+            EnsureGuard(g_app.guard);
         }
         UpdateStatus();
         if (g_app.chrome)

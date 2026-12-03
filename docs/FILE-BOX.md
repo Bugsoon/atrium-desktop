@@ -1,6 +1,6 @@
 # 文件盒（File Box）：非入侵存储、安全边界与交互设计
 
-File Box 是 Atrium Desktop 的桌面文件收纳小组件。受限于 Atrium 的核心底线（不向 Explorer / DWM 注入 DLL、不替换系统文件、不杀 Explorer、不修改系统注册表隐藏原生图标），File Box 采用**纯公开 Windows API + 独立真实子目录托管**方案，在零系统入侵的前提下实现桌面收纳、边缘抽屉与系统图标快捷入口。
+File Box 是 Atrium Desktop 的桌面文件收纳小组件。受限于 Atrium 的核心底线（不向 Explorer / DWM 注入 DLL、不替换系统文件、不杀 Explorer），File Box 采用**纯公开 Windows API + 独立真实子目录托管 + Guard 守护的可逆系统图标隐藏**方案，在不入侵系统进程的前提下实现桌面收纳、边缘抽屉与系统图标收纳。
 
 ## 架构分层
 
@@ -9,7 +9,8 @@ File Box 是 Atrium Desktop 的桌面文件收纳小组件。受限于 Atrium �
 - **`native/core/shell/`**（零 `ui/`、`render/` 依赖）：
   - `file_box_fs.h/.cpp`：路径规范化、OneDrive 同步域对齐、防重名编号、同盘原子移动、跨盘临时文件校验移动、安全回收站删除、退出暂存与启动恢复、空目录清理。
   - `file_box_watch.cpp`：基于 `ReadDirectoryChangesW` 的目录变更监听。
-  - `file_box_sysicons.h/.cpp`：通过公开 Shell CLSID / KnownFolder / CIDA 解析提供“此电脑、回收站、控制面板、网络、用户文件”元数据、图标加载与启动，**不写任何注册表项**。
+  - `file_box_sysicons.h/.cpp`：通过公开 Shell CLSID / KnownFolder / CIDA 解析提供“此电脑、回收站、控制面板、网络、用户文件”元数据、图标加载与启动，并提供按单图标独立控制的 `HideDesktopIcons\NewStartPanel` 可逆同步与 `IShellView::Refresh()` 刷新。
+  - `system_chrome.h/.cpp` & `system_chrome_state.cpp`：将 Atrium 实际隐藏的桌面系统图标列表持久化至 `system.json`（`hiddenDesktopSysIcons`），交由 `Atrium.exe --guard` 与启动恢复兜底还原。
 - **`native/core/ui/`**：
   - `widget_filebox_layout.h`：纯几何布局（卷起标题栏、边缘抽屉两段式形变、底部 Dock 避让、台前调度侧边与多显示器拼接边阻挡判定）。
   - `widget_filebox_face.cpp`：D2D 卡片、图标网格、1 DIP 滚动条与拖放提示绘制。
@@ -49,7 +50,11 @@ File Box 是 Atrium Desktop 的桌面文件收纳小组件。受限于 Atrium �
 ## 边缘抽屉交互与系统图标边界
 
 - **边缘抽屉避让**：自动避让 Atrium 任务栏（含底部 Dock 左右分割）、台前调度同侧（`stageSide_`）以及多显示器公共拼接边（`DetectInteriorMonitorEdges`）；全屏游戏或视频在前台时通过 `GameInFront` 保持静默；全部抽屉收起且光标远离边缘时采样间隔退避至 120 ms 并短路跳过顶层窗口遍历。
-- **系统图标**：通过公开 Shell CLSID 协议打开“此电脑”“回收站”“控制面板”“网络”“用户文件”，清空回收站保留系统确认对话框；不写入 `HideDesktopIcons\NewStartPanel` 注册表项，彻底避免崩溃后原生桌面图标消失。
+- **系统图标（Guard 守护按图标独立隐藏）**：
+  - 通过公开 Shell CLSID 协议打开“此电脑”“回收站”“控制面板”“网络”“用户文件”，清空回收站保留系统确认对话框。
+  - 将桌面系统图标加入文件盒（拖放或右键“系统图标…”）时，仅对**当前在桌面上可见**的该单个图标写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel`（`1` = 隐藏），并立即调用 `IShellView::Refresh()` 刷新桌面，不影响其他桌面系统图标；若某图标原本已被用户在 Windows 中隐藏（例如默认隐藏的“用户文件”），Atrium 绝不记录该图标，也绝不会在移出、退出、崩溃恢复或卸载时误将其取消隐藏。
+  - 写入注册表前先将目标图标 ID 持久化至 `system.json` 的 `hiddenDesktopSysIcons` 并拉起守护进程 `Atrium.exe --guard`；支持多盒子引用计数（仅当所有活动文件盒都不再引用该图标且由 Atrium 隐藏时才还原为 `0`）。
+  - 正常退出 Atrium、关闭小组件模块、从盒子移出/归还/删除盒子、进程异常崩溃（由 `Atrium.exe --guard` 或下次启动 `SystemChrome::UndoLeftover()` 执行）以及运行 `tools/Uninstall.ps1` 时，均会将 `hiddenDesktopSysIcons` 中由 Atrium 隐藏的图标还原为可见（`0`）并刷新桌面。
 
 ## 已知物理边界
 
@@ -61,5 +66,6 @@ File Box 是 Atrium Desktop 的桌面文件收纳小组件。受限于 Atrium �
 ## 自动化验证
 
 - `native/tests/widget_filebox.cpp`：网格与边缘抽屉几何、底部 Dock 避让、台前调度与多屏拼接边避让、同盘/跨盘原子移动（含只读文件与拒覆盖）、大小写撞名、锁定文件批量部分成功、隐藏文件还原、OneDrive 同步域对齐、退出暂存与失败项保留恢复、目录监听与窗口区域裁剪。
-- `native/tests/file_box_sysicons.cpp`：CLSID / 解析名映射、Shell 图标加载与 `Shell IDList Array`（CIDA）提取。
+- `native/tests/file_box_sysicons.cpp`：CLSID / 解析名映射、Shell 图标加载、`Shell IDList Array`（CIDA）提取、隔离注册表测试键的单图标独立读写、预隐藏保护、多盒子引用计数与持久化失败回滚。
+- `native/tests/persistence_recovery.cpp`：`system.json` 的 `hiddenDesktopSysIcons` 往返持久化、向后兼容、任务栏/横幅切换保活以及 `ApplyUndoLeftover` 分步失败重试恢复。
 - `tools/tests/uninstall.tests.ps1`、`tests/SettingsChecks`、`tests/LocalizationChecks`、`tools/check-localization.ps1`。

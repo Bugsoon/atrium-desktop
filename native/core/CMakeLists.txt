@@ -69,6 +69,7 @@ add_library(atrium_core_lib STATIC
     shell/app_registration.cpp
     shell/update_checker.cpp
     shell/system_chrome.cpp
+    shell/system_chrome_state.cpp
     shell/system_status.cpp
     shell/wifi.cpp
     shell/radios.cpp

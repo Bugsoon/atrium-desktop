@@ -20,12 +20,20 @@ struct ShellLinkInfo {
     bool loaded = false;
 };
 
+struct UrlShortcutIconInfo {
+    std::wstring iconFile;
+    int iconIndex = 0;
+    bool hasIcon = false;
+};
+
 // Expands %VAR% environment placeholders dynamically without fixed-buffer truncation.
 std::wstring ExpandEnvPath(const std::wstring& path);
 // True when `parsingName` is a virtual shell target ("shell:..." or "::{...}").
 bool IsVirtualShellTarget(const std::wstring& parsingName);
 // Inspects a .lnk shortcut once to extract its expanded target (with app/ launcher check) and icon location.
 ShellLinkInfo ReadShellLinkInfo(const std::wstring& linkPath);
+// Inspects a .url InternetShortcut INI for a local IconFile and IconIndex.
+UrlShortcutIconInfo ReadUrlShortcutIconInfo(const std::wstring& urlPath);
 // Loads an icon for a pre-inspected .lnk shortcut without reopening CLSID_ShellLink.
 bool LoadShellLinkImage(const std::wstring& parsingName, const ShellLinkInfo& linkInfo, int sizePx, IconImage& out);
 // True when a pre-inspected .lnk carries a usable custom icon or resolves to an icon-bearing target.
@@ -70,5 +78,6 @@ int PickUnplatedAsset(const std::vector<std::wstring>& names, const std::wstring
 // shows, instead of the shell's tile-plated one. `aumid` is "<family>!<app id>".
 bool LoadUnplatedPackageIcon(const std::wstring& aumid, int sizePx, IconImage& out);
 inline bool IsLink(const std::wstring& path) { return path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".lnk") == 0; }
+inline bool IsUrlShortcut(const std::wstring& path) { return path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".url") == 0; }
 
 } // namespace atrium

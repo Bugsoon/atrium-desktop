@@ -58,6 +58,8 @@ const wchar_t* BoxSortModeName(BoxSortMode mode);
 
 std::wstring UserDesktopDir();
 std::wstring PublicDesktopDir();
+bool IsDesktopDirectoryPath(std::wstring_view dir, std::wstring_view userDesktop, std::wstring_view publicDesktop);
+bool ShouldPreferShellMove(std::wstring_view srcPath, std::wstring_view destDir, std::wstring_view userDesktop, std::wstring_view publicDesktop);
 std::wstring ResolveManagedBoxesRoot(std::wstring_view desktopDir, std::wstring_view documentsDir, const std::vector<std::wstring>& syncRoots = {});
 std::wstring AtriumBoxesRootDir();
 

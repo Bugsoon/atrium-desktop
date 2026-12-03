@@ -5,11 +5,15 @@
 #include "shell/file_box_fs.h"
 #include "shell/shell_icon.h"
 #include "shell/shell_launch.h"
+#include "shell/shell_taskbar.h"
 #include "win32_path.h"
 
+#include <exdisp.h>
 #include <objbase.h>
 #include <ole2.h>
+#include <servprov.h>
 #include <shellapi.h>
+#include <shldisp.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winrt/base.h>
@@ -25,6 +29,7 @@ namespace atrium {
 
 namespace {
 
+constexpr const wchar_t* kHideDesktopIconsSubKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel";
 constexpr const wchar_t* kControlPanelCategoryClsid = L"{26EE0668-A00A-44D7-9371-BEB064C98683}";
 constexpr const wchar_t* kLegacyNetworkClsid = L"{208D2C60-3AEA-1069-A2D7-08002B30309D}";
 
@@ -90,6 +95,22 @@ struct ScopedHGlobalLock {
     }
 };
 
+std::wstring NormalizeRegSubKey(std::wstring_view regSubKeyOverride)
+{
+    return regSubKeyOverride.empty() ? std::wstring(kHideDesktopIconsSubKey) : std::wstring(regSubKeyOverride);
+}
+
+bool ReadRegDword(HKEY root, const std::wstring& subKey, const wchar_t* valueName, DWORD& outVal)
+{
+    DWORD type = 0;
+    DWORD data = 0;
+    DWORD size = sizeof(data);
+    if (RegGetValueW(root, subKey.c_str(), valueName, RRF_RT_REG_DWORD, &type, &data, &size) != ERROR_SUCCESS || size != sizeof(data))
+        return false;
+    outVal = data;
+    return true;
+}
+
 bool ValidatePidlBounds(const uint8_t* base, SIZE_T totalBytes, UINT offset)
 {
     if (offset >= totalBytes || totalBytes - offset < sizeof(USHORT))
@@ -148,6 +169,50 @@ std::wstring QueryShellDisplayName(const std::wstring& parsingName)
     return label;
 }
 
+bool HideDesktopSysIconBatch(const std::vector<DesktopSystemIcon>& toHide, std::vector<DesktopSystemIcon>& ownedHidden, const DesktopSysIconOps& ops,
+                             const std::function<bool(const std::vector<DesktopSystemIcon>&)>& saveOwned, bool& pendingRollbackSave)
+{
+    std::vector<DesktopSystemIcon> intended = ownedHidden;
+    intended.insert(intended.end(), toHide.begin(), toHide.end());
+    CanonicalizeDesktopSystemIcons(intended);
+    if (!saveOwned(intended)) {
+        Log(L"chrome: could not save recovery record; desktop system icons left visible");
+        return false;
+    }
+    bool changed = false;
+    for (DesktopSystemIcon icon : toHide) {
+        if (ops.setHidden(icon, true)) {
+            ownedHidden.push_back(icon);
+            changed = true;
+            Log(L"chrome: desktop system icon hidden (%s)", DesktopSystemIconId(icon));
+        } else {
+            Log(L"chrome: could not hide desktop system icon (%s)", DesktopSystemIconId(icon));
+        }
+    }
+    CanonicalizeDesktopSystemIcons(ownedHidden);
+    pendingRollbackSave = (ownedHidden != intended);
+    return changed;
+}
+
+bool RestoreDesktopSysIconBatch(const std::vector<DesktopSystemIcon>& toRestore, std::vector<DesktopSystemIcon>& ownedHidden, const DesktopSysIconOps& ops,
+                                const std::function<bool(const std::vector<DesktopSystemIcon>&)>& saveOwned)
+{
+    bool changed = false;
+    for (DesktopSystemIcon icon : toRestore) {
+        if (ops.setHidden(icon, false)) {
+            std::erase(ownedHidden, icon);
+            changed = true;
+            Log(L"chrome: desktop system icon restored (%s)", DesktopSystemIconId(icon));
+        } else {
+            Log(L"chrome: could not restore desktop system icon (%s)", DesktopSystemIconId(icon));
+        }
+    }
+    CanonicalizeDesktopSystemIcons(ownedHidden);
+    if (!saveOwned(ownedHidden))
+        Log(L"chrome: could not update recovery record after restoring desktop system icons");
+    return changed;
+}
+
 } // namespace
 
 const std::vector<DesktopSystemIcon>& AllDesktopSystemIcons()
@@ -167,6 +232,20 @@ std::optional<DesktopSystemIcon> ParseDesktopSystemIconId(std::wstring_view id)
             return m.icon;
     }
     return std::nullopt;
+}
+
+std::optional<DesktopSystemIcon> ParseDesktopSystemIconToken(std::wstring_view token)
+{
+    if (const auto byId = ParseDesktopSystemIconId(token))
+        return byId;
+    return ParseDesktopSystemIconFromParsingName(token);
+}
+
+void CanonicalizeDesktopSystemIcons(std::vector<DesktopSystemIcon>& icons)
+{
+    std::ranges::sort(icons, [](DesktopSystemIcon a, DesktopSystemIcon b) { return static_cast<int>(a) < static_cast<int>(b); });
+    const auto dup = std::ranges::unique(icons);
+    icons.erase(dup.begin(), dup.end());
 }
 
 const wchar_t* DesktopSystemIconClsid(DesktopSystemIcon icon) { return MetaOf(icon).clsid; }
@@ -242,6 +321,137 @@ void NotifyDesktopIconsUpdated()
         ScopedCoTaskMem mem(desktopPidl);
         SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, desktopPidl, nullptr);
     }
+}
+
+bool IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon icon, std::wstring_view regSubKeyOverride)
+{
+    const std::wstring subKey = NormalizeRegSubKey(regSubKeyOverride);
+    const wchar_t* clsid = DesktopSystemIconClsid(icon);
+    DWORD val = 0;
+    if (ReadRegDword(HKEY_CURRENT_USER, subKey, clsid, val))
+        return val == 0;
+    if (regSubKeyOverride.empty() && ReadRegDword(HKEY_LOCAL_MACHINE, subKey, clsid, val))
+        return val == 0;
+    // Windows enables Recycle Bin by default when no HideDesktopIcons value exists.
+    return icon == DesktopSystemIcon::RecycleBin;
+}
+
+bool SetDesktopSystemIconHidden(DesktopSystemIcon icon, bool hidden, std::wstring_view regSubKeyOverride)
+{
+    const std::wstring subKey = NormalizeRegSubKey(regSubKeyOverride);
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, subKey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return false;
+    const DWORD val = hidden ? 1UL : 0UL;
+    const LSTATUS st = RegSetValueExW(key, DesktopSystemIconClsid(icon), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    RegCloseKey(key);
+    return st == ERROR_SUCCESS;
+}
+
+void RefreshDesktopShellView()
+{
+    NotifyDesktopIconsUpdated();
+    const HWND shellWnd = GetShellWindow();
+    if (!shellWnd || !ShellResponsive(shellWnd, 300, false))
+        return;
+
+    winrt::com_ptr<IShellWindows> shellWindows;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(shellWindows.put()))) || !shellWindows)
+        return;
+    VARIANT empty{};
+    VariantInit(&empty);
+    long hwndOut = 0;
+    winrt::com_ptr<IDispatch> desktopDisp;
+    if (shellWindows->FindWindowSW(&empty, &empty, SWC_DESKTOP, &hwndOut, SWFO_NEEDDISPATCH, desktopDisp.put()) != S_OK || !desktopDisp)
+        return;
+    auto provider = desktopDisp.try_as<IServiceProvider>();
+    if (!provider)
+        return;
+    winrt::com_ptr<IShellBrowser> browser;
+    if (FAILED(provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(browser.put()))) || !browser)
+        return;
+    winrt::com_ptr<IShellView> view;
+    if (FAILED(browser->QueryActiveShellView(view.put())) || !view)
+        return;
+    view->Refresh();
+}
+
+DesktopSysIconOps LiveDesktopSysIconOps(std::wstring_view regSubKeyOverride)
+{
+    const std::wstring overrideCopy(regSubKeyOverride);
+    return DesktopSysIconOps{
+        .isVisibleOnDesktop = [overrideCopy](DesktopSystemIcon icon) { return IsDesktopSystemIconVisibleOnDesktop(icon, overrideCopy); },
+        .setHidden = [overrideCopy](DesktopSystemIcon icon, bool hidden) { return SetDesktopSystemIconHidden(icon, hidden, overrideCopy); },
+        .refreshDesktop = overrideCopy.empty() ? std::function<void()>(RefreshDesktopShellView) : std::function<void()>{},
+    };
+}
+
+bool ApplyDesktopSysIconsSync(const std::vector<DesktopSystemIcon>& desired, std::vector<DesktopSystemIcon>& ownedHidden, const DesktopSysIconOps& ops,
+                              const std::function<bool(const std::vector<DesktopSystemIcon>&)>& saveOwned)
+{
+    if (!ops.isVisibleOnDesktop || !ops.setHidden || !saveOwned)
+        return false;
+
+    std::vector<DesktopSystemIcon> wanted = desired;
+    CanonicalizeDesktopSystemIcons(wanted);
+    CanonicalizeDesktopSystemIcons(ownedHidden);
+
+    std::vector<DesktopSystemIcon> toHide;
+    for (DesktopSystemIcon icon : wanted) {
+        if (std::ranges::find(ownedHidden, icon) != ownedHidden.end())
+            continue;
+        if (ops.isVisibleOnDesktop(icon))
+            toHide.push_back(icon);
+    }
+
+    std::vector<DesktopSystemIcon> toRestore;
+    for (DesktopSystemIcon icon : ownedHidden) {
+        if (std::ranges::find(wanted, icon) == wanted.end())
+            toRestore.push_back(icon);
+    }
+
+    if (toHide.empty() && toRestore.empty())
+        return false;
+
+    bool anyDesktopChanged = false;
+    bool pendingRollbackSave = false;
+    if (!toHide.empty())
+        anyDesktopChanged = HideDesktopSysIconBatch(toHide, ownedHidden, ops, saveOwned, pendingRollbackSave) || anyDesktopChanged;
+
+    if (!toRestore.empty()) {
+        anyDesktopChanged = RestoreDesktopSysIconBatch(toRestore, ownedHidden, ops, saveOwned) || anyDesktopChanged;
+    } else if (pendingRollbackSave && !saveOwned(ownedHidden)) {
+        Log(L"chrome: could not update recovery record after desktop system icon hide failure");
+    }
+
+    if (anyDesktopChanged && ops.refreshDesktop)
+        ops.refreshDesktop();
+    return anyDesktopChanged;
+}
+
+std::vector<DesktopSystemIcon> ApplyDesktopSysIconsUndo(const std::vector<DesktopSystemIcon>& recorded, const DesktopSysIconOps& ops)
+{
+    std::vector<DesktopSystemIcon> icons = recorded;
+    CanonicalizeDesktopSystemIcons(icons);
+    if (icons.empty())
+        return {};
+    if (!ops.setHidden)
+        return icons;
+
+    std::vector<DesktopSystemIcon> remaining;
+    bool anyRestored = false;
+    for (DesktopSystemIcon icon : icons) {
+        if (ops.setHidden(icon, false)) {
+            anyRestored = true;
+            Log(L"chrome: desktop system icon restored (%s)", DesktopSystemIconId(icon));
+        } else {
+            remaining.push_back(icon);
+            Log(L"chrome: could not restore desktop system icon (%s)", DesktopSystemIconId(icon));
+        }
+    }
+    if (anyRestored && ops.refreshDesktop)
+        ops.refreshDesktop();
+    return remaining;
 }
 
 std::vector<DesktopSystemIcon> ExtractDesktopSystemIconsFromDataObject(IDataObject* data)

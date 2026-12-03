@@ -46,6 +46,7 @@ struct BoxFilesPayload {
 
 struct BoxOpDonePayload {
     void* widget = nullptr;
+    unsigned epoch = 0;
     bool removeWidget = false;
     bool refreshRecycleBoxes = false;
     bool refreshAllBoxes = false;
@@ -244,10 +245,8 @@ void AppendFolderFileItems(const std::wstring& folder, BoxSortMode sort, UINT ic
             v.icon = cached->second.icon;
         } else {
             IconImage loaded;
-            if (LoadShellImage(e.fullPath, iconPx, loaded, !e.isDir && IsImageFileExt(e.extension)) && !loaded.Empty()) {
-                ApplySquircleMaskIfFullBleed(loaded);
+            if (LoadShellImage(e.fullPath, iconPx, loaded, !e.isDir && IsImageFileExt(e.extension)) && !loaded.Empty())
                 v.icon = std::make_shared<const IconImage>(std::move(loaded));
-            }
             if (iconCache.size() >= 512)
                 iconCache.clear();
             iconCache[cacheKey] = CachedBoxIcon{e.modified, e.size, iconPx, v.icon};
@@ -357,6 +356,9 @@ void DesktopWidgets::StartBoxWatch(Widget& w)
 
 void DesktopWidgets::EnqueueFileJob(FileJob job, void* cancelLoadFor)
 {
+    job.epoch = fileOpEpoch_;
+    if (job.op != FileJob::Op::Load)
+        sysIconSyncGate_.OnFileOpQueued();
     if (!fileWorker_.joinable()) {
         fileStop_ = false;
         fileCancel_.store(false, std::memory_order_relaxed);
@@ -422,6 +424,7 @@ void DesktopWidgets::RunBoxActionJob(const FileJob& job)
 {
     auto done = std::make_unique<BoxOpDonePayload>();
     done->widget = job.widget;
+    done->epoch = job.epoch;
     if (job.widget)
         done->refreshWidgets.push_back(job.widget);
     if (job.refreshSource && job.refreshSource != job.widget)
@@ -587,6 +590,19 @@ void DesktopWidgets::NotifyTransferSummary(const BoxTransferResult& res, bool is
 void DesktopWidgets::OnBoxFileOpDone(LPARAM lp)
 {
     auto done = TakePosted<BoxOpDonePayload>(lp);
+    const bool tracked = done->epoch == fileOpEpoch_;
+    struct SyncScope {
+        DesktopWidgets* self = nullptr;
+        bool active = false;
+        SyncScope(DesktopWidgets* s, bool on) : self(s), active(on) {}
+        SyncScope(const SyncScope&) = delete;
+        SyncScope& operator=(const SyncScope&) = delete;
+        ~SyncScope()
+        {
+            if (active && self->sysIconSyncGate_.OnFileOpFinished())
+                self->SyncDesktopSystemIcons();
+        }
+    } syncScope(this, tracked);
     NotifyTransferSummary(done->transferRes, done->isReturnOp);
     if (done->removeWidget) {
         auto* wd = static_cast<Widget*>(done->widget);
@@ -646,10 +662,10 @@ void DesktopWidgets::OnBoxDropFiles(LPARAM lp)
     auto* wd = static_cast<Widget*>(drop->widget);
     if (!Has(wd) || wd->removing || wd->kind != WidgetKind::FileBox)
         return;
-    if (!drop->systemIcons.empty())
-        AddSystemIconsToBox(*wd, drop->systemIcons);
     if (!drop->paths.empty())
         QueueBoxTransfer(*wd, std::move(drop->paths), drop->copy);
+    if (!drop->systemIcons.empty())
+        AddSystemIconsToBox(*wd, drop->systemIcons);
 }
 
 void DesktopWidgets::QueueBoxTransfer(Widget& w, std::vector<std::wstring> paths, bool copy, Widget* refreshSource)

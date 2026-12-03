@@ -1,4 +1,5 @@
 #include "shell/file_box_fs.h"
+#include "ui/desktop_widgets.h"
 #include "ui/widget_filebox_layout.h"
 #include "ui/widget_stacking.h"
 
@@ -427,11 +428,59 @@ bool TestWindowRegionCoverage()
     return Require(WindowCoversScreenPoint(guard.hwnd, raw, POINT{raw.left + 150, raw.top + 100}), "clearing window region restores full rect coverage");
 }
 
+bool TestDesktopSysIconSyncDeferral()
+{
+    DesktopSysIconSyncGate gate;
+    // No async fileop queued: sysicon sync runs immediately (e.g., box with sysicons only or menu toggle).
+    if (!Require(gate.ActiveFileOps() == 0 && !gate.PendingSync(), "gate starts idle") ||
+        !Require(gate.RequestSync() && !gate.PendingSync(), "idle RequestSync fires immediately")) {
+        return false;
+    }
+
+    // Queueing ReturnFolder / ReturnAllManaged defers sysicon sync until WM_WIDGET_FILEOP_DONE.
+    gate.OnFileOpQueued();
+    if (!Require(gate.ActiveFileOps() == 1, "active count increments when fileop queued") ||
+        !Require(!gate.RequestSync() && gate.PendingSync(), "RequestSync defers while fileop is active") ||
+        !Require(gate.OnFileOpFinished() && gate.ActiveFileOps() == 0 && !gate.PendingSync(),
+                 "OnFileOpFinished triggers deferred sysicon sync once active count reaches zero") ||
+        !Require(!gate.OnFileOpFinished() && gate.ActiveFileOps() == 0, "extra completion does not underflow or double-sync")) {
+        return false;
+    }
+
+    // Overlapping fileops (e.g., two boxes returned back-to-back, or RemoveNow inside OnBoxFileOpDone):
+    // sysicon sync stays deferred until the LAST active op completes, and coalesces into a single sync.
+    gate.OnFileOpQueued();
+    gate.OnFileOpQueued();
+    if (!Require(!gate.RequestSync() && gate.PendingSync(), "sync deferred while two ops are active") ||
+        !Require(!gate.OnFileOpFinished() && gate.ActiveFileOps() == 1 && gate.PendingSync(),
+                 "first completion keeps sync deferred while second fileop is still in flight") ||
+        !Require(!gate.RequestSync(), "second RequestSync during active op coalesces into pending flag") ||
+        !Require(gate.OnFileOpFinished() && gate.ActiveFileOps() == 0 && !gate.PendingSync(),
+                 "final completion triggers single coalesced sync")) {
+        return false;
+    }
+
+    // Fileop without any sysicon change never triggers a spurious sync on completion.
+    gate.OnFileOpQueued();
+    if (!Require(!gate.OnFileOpFinished() && gate.ActiveFileOps() == 0 && !gate.PendingSync(),
+                 "fileop with no pending sysicon sync completes silently")) {
+        return false;
+    }
+
+    // Reset (on SetEnabled(false)) clears active & pending state cleanly.
+    gate.OnFileOpQueued();
+    (void)gate.RequestSync();
+    gate.Reset();
+    return Require(gate.ActiveFileOps() == 0 && !gate.PendingSync() && gate.RequestSync(),
+                   "Reset clears active/pending state so subsequent idle syncs run immediately");
+}
+
 } // namespace
 
 int main()
 {
     const bool ok = TestModeParsers() && TestRollupGeometry() && TestEdgeDrawerAutoAlignAndShrink() && TestSnapDetachAndGrid() && TestDesktopExposureCheck() &&
-                    TestBottomEdgeAndDockAvoidance() && TestMultiMonitorAndStageSideAvoidance() && TestWindowRegionCoverage();
+                    TestBottomEdgeAndDockAvoidance() && TestMultiMonitorAndStageSideAvoidance() && TestWindowRegionCoverage() &&
+                    TestDesktopSysIconSyncDeferral();
     return ok ? 0 : 1;
 }
