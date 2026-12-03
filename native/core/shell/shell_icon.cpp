@@ -693,7 +693,7 @@ std::wstring NormalizeUrlIconFile(std::wstring_view val)
     if (path.size() >= 5 && _wcsnicmp(path.c_str(), L"file:", 5) == 0) {
         std::wstring buf(std::max<size_t>(MAX_PATH, path.size() + 1), L'\0');
         DWORD len = static_cast<DWORD>(buf.size());
-        path = SUCCEEDED(PathCreateFromUrlW(path.c_str(), buf.data(), &len, 0)) ? std::wstring(buf.c_str()) : std::wstring{};
+        path = SUCCEEDED(PathCreateFromUrlW(path.c_str(), buf.data(), &len, 0)) ? buf.substr(0, std::min<size_t>(len, buf.find(L'\0'))) : std::wstring{};
     }
     path = ExpandEnvPath(path);
     std::ranges::replace(path, L'/', L'\\');
@@ -720,8 +720,9 @@ UrlShortcutIconInfo ReadUrlShortcutIconInfo(const std::wstring& urlPath)
             if (_wcsicmp(key.c_str(), L"IconFile") == 0 && info.iconFile.empty())
                 info.iconFile = NormalizeUrlIconFile(val);
             else if (_wcsicmp(key.c_str(), L"IconIndex") == 0 && !val.empty()) {
+                const std::wstring idxText(val);
                 wchar_t* end = nullptr;
-                if (const long parsed = wcstol(val.data(), &end, 10); end == val.data() + val.size())
+                if (const long parsed = wcstol(idxText.c_str(), &end, 10); end == idxText.c_str() + idxText.size())
                     info.iconIndex = static_cast<int>(parsed);
             }
         }

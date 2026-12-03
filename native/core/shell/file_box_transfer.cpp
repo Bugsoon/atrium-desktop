@@ -171,7 +171,7 @@ winrt::com_ptr<IFileOperation> CreateShellFileOperation(ShellOpKind kind)
 
 class TransferProgressSink : public winrt::implements<TransferProgressSink, IFileOperationProgressSink> {
 public:
-    TransferProgressSink(const std::atomic<bool>* cancel, std::unordered_map<std::wstring, std::wstring>* actualDests = nullptr) noexcept
+    explicit TransferProgressSink(const std::atomic<bool>* cancel, std::unordered_map<std::wstring, std::wstring>* actualDests = nullptr) noexcept
         : cancel_(cancel),
           actualDests_(actualDests)
     {

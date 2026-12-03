@@ -197,8 +197,11 @@ bool TestIsolatedRegistryVisibility()
         L"Software\\AtriumTest\\HideDesktopIcons-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
     struct ScopedRegCleanup {
         std::wstring key;
+        explicit ScopedRegCleanup(std::wstring k) : key(std::move(k)) {}
+        ScopedRegCleanup(const ScopedRegCleanup&) = delete;
+        ScopedRegCleanup& operator=(const ScopedRegCleanup&) = delete;
         ~ScopedRegCleanup() { RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str()); }
-    } cleanup{testSubKey};
+    } cleanup(testSubKey);
 
     // Absent values: Windows defaults Recycle Bin to visible and the other 4 to hidden.
     if (!Require(IsDesktopSystemIconVisibleOnDesktop(DesktopSystemIcon::RecycleBin, testSubKey), "absent Recycle Bin defaults visible") ||
