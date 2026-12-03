@@ -1,5 +1,7 @@
 # Clang-tidy pipeline helper dot-sourced by tools/lint.ps1; never execute standalone.
 
+. (Join-Path $PSScriptRoot 'ninja-deps.ps1')
+
 function Get-VsPath {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path $vswhere) { & $vswhere -latest -products * -property installationPath 2>$null } else { $null }
@@ -287,11 +289,24 @@ function Invoke-TidyCheck(
         }
     } else {
         $build = Join-Path $Root 'native/build/tidy'
-        $cmakeArgs = @('-S', (Join-Path $Root 'native'), '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON', '-DATRIUM_DEVELOPMENT=OFF', '-DATRIUM_BUILD_TESTS=ON')
-        if ($ninja) { $cmakeArgs += "-DCMAKE_MAKE_PROGRAM=$ninja" }
-        Invoke-Tool 'cmake' $cmakeArgs | Out-Null
-        Invoke-Tool 'cmake' @('--build', $build) | Out-Null # the generated shader headers
+        $ninjaConsole = Enter-NinjaUtf8Console
+        try {
+            if (Test-Path -LiteralPath $build -PathType Container) {
+                $depIssue = Get-NinjaBuildDepsIssue -BuildDir $build -NinjaExe $ninja
+                if ($depIssue) {
+                    Write-Host "Cleaning $build (broken Ninja header dependencies: $depIssue)"
+                    Remove-Item -LiteralPath $build -Recurse -Force
+                }
+            }
+            $cmakeArgs = @('-S', (Join-Path $Root 'native'), '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+                '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON', '-DATRIUM_DEVELOPMENT=OFF', '-DATRIUM_BUILD_TESTS=ON')
+            if ($ninja) { $cmakeArgs += "-DCMAKE_MAKE_PROGRAM=$ninja" }
+            Invoke-Tool 'cmake' $cmakeArgs | Out-Null
+            Invoke-Tool 'cmake' @('--build', $build) | Out-Null # the generated shader headers
+            Assert-NinjaDepsRecorded -BuildDir $build -NinjaExe $ninja
+        } finally {
+            Exit-NinjaUtf8Console $ninjaConsole
+        }
     }
 
     $ccEntries = @((Get-Content -LiteralPath (Join-Path $build 'compile_commands.json') -Raw | ConvertFrom-Json))
