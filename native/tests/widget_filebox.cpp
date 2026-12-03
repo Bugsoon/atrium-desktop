@@ -455,15 +455,13 @@ bool TestDesktopSysIconSyncDeferral()
         !Require(!gate.OnFileOpFinished() && gate.ActiveFileOps() == 1 && gate.PendingSync(),
                  "first completion keeps sync deferred while second fileop is still in flight") ||
         !Require(!gate.RequestSync(), "second RequestSync during active op coalesces into pending flag") ||
-        !Require(gate.OnFileOpFinished() && gate.ActiveFileOps() == 0 && !gate.PendingSync(),
-                 "final completion triggers single coalesced sync")) {
+        !Require(gate.OnFileOpFinished() && gate.ActiveFileOps() == 0 && !gate.PendingSync(), "final completion triggers single coalesced sync")) {
         return false;
     }
 
     // Fileop without any sysicon change never triggers a spurious sync on completion.
     gate.OnFileOpQueued();
-    if (!Require(!gate.OnFileOpFinished() && gate.ActiveFileOps() == 0 && !gate.PendingSync(),
-                 "fileop with no pending sysicon sync completes silently")) {
+    if (!Require(!gate.OnFileOpFinished() && gate.ActiveFileOps() == 0 && !gate.PendingSync(), "fileop with no pending sysicon sync completes silently")) {
         return false;
     }
 

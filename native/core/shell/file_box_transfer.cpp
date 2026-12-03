@@ -172,7 +172,10 @@ winrt::com_ptr<IFileOperation> CreateShellFileOperation(ShellOpKind kind)
 class TransferProgressSink : public winrt::implements<TransferProgressSink, IFileOperationProgressSink> {
 public:
     TransferProgressSink(const std::atomic<bool>* cancel, std::unordered_map<std::wstring, std::wstring>* actualDests = nullptr) noexcept
-        : cancel_(cancel), actualDests_(actualDests) {}
+        : cancel_(cancel),
+          actualDests_(actualDests)
+    {
+    }
 
     HRESULT __stdcall StartOperations() override { return CheckCancel(); }
     HRESULT __stdcall FinishOperations(HRESULT) override { return S_OK; }
@@ -447,8 +450,8 @@ void ExecuteShellTransferBatch(TransferContext& ctx, const std::atomic<bool>* ca
         }
         const bool sameName = IsSamePath(item.targetName, FileNameOfPath(item.src));
         const LPCWSTR newName = sameName ? nullptr : item.targetName.c_str();
-        const HRESULT hrQueue = item.copy ? op->CopyItem(srcItem.get(), destItem.get(), newName, nullptr) :
-                                            op->MoveItem(srcItem.get(), destItem.get(), newName, nullptr);
+        const HRESULT hrQueue =
+            item.copy ? op->CopyItem(srcItem.get(), destItem.get(), newName, nullptr) : op->MoveItem(srcItem.get(), destItem.get(), newName, nullptr);
         if (FAILED(hrQueue)) {
             RunFastMoveFallback(item, cancel, ctx.fastMoves, result);
             continue;
@@ -733,9 +736,8 @@ BoxStashResult StashFolderFilesToDesktop(const std::wstring& folder, const std::
     return StashNamedFilesToDesktop(cleanFolder, names, desktopOverride);
 }
 
-BoxRestoreResult RestoreBoxFilesFromDesktopWithPolicy(const std::wstring& folder, const std::vector<StashedBoxItem>& items,
-                                                      const std::wstring& desktopOverride, std::wstring_view userDesktop, std::wstring_view publicDesktop,
-                                                      bool forceShellInitFail)
+BoxRestoreResult RestoreBoxFilesFromDesktopWithPolicy(const std::wstring& folder, const std::vector<StashedBoxItem>& items, const std::wstring& desktopOverride,
+                                                      std::wstring_view userDesktop, std::wstring_view publicDesktop, bool forceShellInitFail)
 {
     BoxRestoreResult res;
     std::wstring cleanFolder, desktop;

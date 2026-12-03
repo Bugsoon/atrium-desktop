@@ -342,10 +342,9 @@ void CheckUrlShortcutParsing()
         return ReadUrlShortcutIconInfo(f.path);
     };
 
-    const UrlShortcutIconInfo steam = parseCase(
-        L"_steam",
-        "[{000214A0-0000-0000-C000-000000000046}]\r\nProp3=19,0\r\n[InternetShortcut]\r\nIDList=\r\nIconIndex=0\r\n"
-        "URL=steam://rungameid/2379780\r\nIconFile=D:\\Game\\steam\\steam\\games\\test.ico\r\n");
+    const UrlShortcutIconInfo steam =
+        parseCase(L"_steam", "[{000214A0-0000-0000-C000-000000000046}]\r\nProp3=19,0\r\n[InternetShortcut]\r\nIDList=\r\nIconIndex=0\r\n"
+                             "URL=steam://rungameid/2379780\r\nIconFile=D:\\Game\\steam\\steam\\games\\test.ico\r\n");
     Check(steam.hasIcon && steam.iconFile == L"D:\\Game\\steam\\steam\\games\\test.ico" && steam.iconIndex == 0,
           "ReadUrlShortcutIconInfo parses standard Steam [InternetShortcut]");
 
@@ -430,9 +429,9 @@ void CheckUrlShortcutLoadShellImage()
     }
 
     ScopedTempFile urlResFile{base + L"_res.url"};
-    Check(WriteTextFile(urlResFile.path,
-                        "[InternetShortcut]\r\nURL=https://example.com\r\nIconFile=%SystemRoot%\\System32\\imageres.dll\r\nIconIndex=-109\r\n"),
-          "create resource-index .url fixture");
+    Check(
+        WriteTextFile(urlResFile.path, "[InternetShortcut]\r\nURL=https://example.com\r\nIconFile=%SystemRoot%\\System32\\imageres.dll\r\nIconIndex=-109\r\n"),
+        "create resource-index .url fixture");
     IconImage resLoaded;
     Check(LoadShellImage(urlResFile.path, 48, resLoaded, false) && !resLoaded.Empty() && resLoaded.width == 48 && resLoaded.height == 48 &&
               IsPremultipliedBgra(resLoaded),

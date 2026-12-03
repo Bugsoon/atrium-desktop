@@ -35,9 +35,8 @@ BoxTransferResult TransferFilesToFolderWithPolicy(const std::vector<std::wstring
                                                   bool forceShellInitFail);
 BoxStashResult StashNamedFilesToDesktopWithPolicy(const std::wstring& folder, const std::vector<std::wstring>& names, const std::wstring& desktopOverride,
                                                   std::wstring_view userDesktop, std::wstring_view publicDesktop, bool forceShellInitFail);
-BoxRestoreResult RestoreBoxFilesFromDesktopWithPolicy(const std::wstring& folder, const std::vector<StashedBoxItem>& items,
-                                                      const std::wstring& desktopOverride, std::wstring_view userDesktop, std::wstring_view publicDesktop,
-                                                      bool forceShellInitFail);
+BoxRestoreResult RestoreBoxFilesFromDesktopWithPolicy(const std::wstring& folder, const std::vector<StashedBoxItem>& items, const std::wstring& desktopOverride,
+                                                      std::wstring_view userDesktop, std::wstring_view publicDesktop, bool forceShellInitFail);
 
 } // namespace atrium
 
@@ -639,10 +638,9 @@ bool TestDesktopShellBatchAndFallback()
     if (!Require(lockH != INVALID_HANDLE_VALUE, "lock file for desktop IFileOperation test"))
         return false;
 
-    const BoxTransferResult ret = TransferFilesToFolderWithPolicy(
-        {srcLnk.wstring(), srcUrl.wstring(), srcColLnk.wstring(), srcColUrl.wstring(), srcCase.wstring(), srcRo.wstring(), srcHid.wstring(),
-         srcLocked.wstring(), srcSub.wstring()},
-        fakeDesktop.wstring(), false, nullptr, fakeDesktop.wstring(), L"", false);
+    const BoxTransferResult ret = TransferFilesToFolderWithPolicy({srcLnk.wstring(), srcUrl.wstring(), srcColLnk.wstring(), srcColUrl.wstring(),
+                                                                   srcCase.wstring(), srcRo.wstring(), srcHid.wstring(), srcLocked.wstring(), srcSub.wstring()},
+                                                                  fakeDesktop.wstring(), false, nullptr, fakeDesktop.wstring(), L"", false);
     CloseHandle(lockH);
     SetFileAttributesW((fakeDesktop / L"ReadOnly.txt").c_str(), FILE_ATTRIBUTE_NORMAL);
 
@@ -661,8 +659,8 @@ bool TestDesktopShellBatchAndFallback()
     }
 
     // Move FROM fakeDesktop into boxDir via IFileOperation.
-    const BoxTransferResult intoBox = TransferFilesToFolderWithPolicy({(fakeDesktop / L"Tool.lnk").wstring()}, boxDir.wstring(), false, nullptr,
-                                                                      fakeDesktop.wstring(), L"", false);
+    const BoxTransferResult intoBox =
+        TransferFilesToFolderWithPolicy({(fakeDesktop / L"Tool.lnk").wstring()}, boxDir.wstring(), false, nullptr, fakeDesktop.wstring(), L"", false);
     if (!Require(intoBox.succeeded == 1 && intoBox.failed == 0 && !std::filesystem::exists(fakeDesktop / L"Tool.lnk") && std::filesystem::exists(srcLnk),
                  "moving item off desktop into box succeeds via IFileOperation")) {
         return false;
@@ -671,8 +669,7 @@ bool TestDesktopShellBatchAndFallback()
     // Verify fallback to TryFastMove when COM/IFileOperation fails to initialize.
     const std::filesystem::path fbSrc = boxDir / L"Fallback.lnk";
     WriteSampleFile(fbSrc, "fallback-bytes");
-    const BoxTransferResult fbRes =
-        TransferFilesToFolderWithPolicy({fbSrc.wstring()}, fakeDesktop.wstring(), false, nullptr, fakeDesktop.wstring(), L"", true);
+    const BoxTransferResult fbRes = TransferFilesToFolderWithPolicy({fbSrc.wstring()}, fakeDesktop.wstring(), false, nullptr, fakeDesktop.wstring(), L"", true);
     if (!Require(fbRes.succeeded == 1 && fbRes.failed == 0 && !std::filesystem::exists(fbSrc) && std::filesystem::exists(fakeDesktop / L"Fallback.lnk"),
                  "desktop transfer falls back to TryFastMove when IFileOperation init fails")) {
         return false;
@@ -683,8 +680,8 @@ bool TestDesktopShellBatchAndFallback()
     EnsureDirectoryTree(stashBox.wstring());
     WriteSampleFile(stashBox / L"Collide.lnk", "box-collide");
     WriteSampleFile(stashBox / L"Unique.url", "[InternetShortcut]\r\nURL=https://unique.example\r\n");
-    const BoxStashResult stashed = StashNamedFilesToDesktopWithPolicy(stashBox.wstring(), {L"Collide.lnk", L"Unique.url"}, fakeDesktop.wstring(),
-                                                                      fakeDesktop.wstring(), L"", false);
+    const BoxStashResult stashed =
+        StashNamedFilesToDesktopWithPolicy(stashBox.wstring(), {L"Collide.lnk", L"Unique.url"}, fakeDesktop.wstring(), fakeDesktop.wstring(), L"", false);
     if (!Require(stashed.moved == 2 && stashed.skipped == 0 && std::filesystem::exists(fakeDesktop / L"Collide (3).lnk") &&
                      std::filesystem::exists(fakeDesktop / L"Unique.url"),
                  "desktop-policy StashNamedFilesToDesktop moves shortcuts via IFileOperation with collision rename")) {

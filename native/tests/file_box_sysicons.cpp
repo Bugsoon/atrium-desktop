@@ -207,8 +207,7 @@ bool TestIsolatedRegistryVisibility()
         return false;
 
     // Seed isolated key: 4 visible (0), User's Files pre-hidden (1).
-    for (DesktopSystemIcon icon :
-         {DesktopSystemIcon::ThisPc, DesktopSystemIcon::RecycleBin, DesktopSystemIcon::ControlPanel, DesktopSystemIcon::Network}) {
+    for (DesktopSystemIcon icon : {DesktopSystemIcon::ThisPc, DesktopSystemIcon::RecycleBin, DesktopSystemIcon::ControlPanel, DesktopSystemIcon::Network}) {
         if (!Require(SetDesktopSystemIconHidden(icon, false, testSubKey), "seed visible icon in isolated key"))
             return false;
     }
@@ -227,11 +226,8 @@ bool TestIsolatedRegistryVisibility()
 
 struct MockDesktopSysIconEnv {
     std::map<DesktopSystemIcon, bool> visible = {
-        {DesktopSystemIcon::ThisPc, true},
-        {DesktopSystemIcon::RecycleBin, true},
-        {DesktopSystemIcon::ControlPanel, true},
-        {DesktopSystemIcon::Network, true},
-        {DesktopSystemIcon::UserFiles, false},
+        {DesktopSystemIcon::ThisPc, true},  {DesktopSystemIcon::RecycleBin, true}, {DesktopSystemIcon::ControlPanel, true},
+        {DesktopSystemIcon::Network, true}, {DesktopSystemIcon::UserFiles, false},
     };
     std::vector<DesktopSystemIcon> owned;
     std::vector<DesktopSystemIcon> persisted;
