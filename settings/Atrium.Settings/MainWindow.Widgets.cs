@@ -32,6 +32,9 @@ public sealed partial class MainWindow
         new("calendar", "large", Loc.T("Lunar month calendar"), Loc.T("Lunar date or festival under each day"), "Calendar"),
         new("notes", "small", Loc.T("Notes"), Loc.T("Click to type"), "Productivity"),
         new("reminders", "medium", Loc.T("Reminders"), Loc.T("Check off completed items"), "Productivity"),
+        new("filebox", "small", Loc.T("File Box"), Loc.T("Compact box; drag files in, or drag to screen edge to hide"), "Productivity"),
+        new("filebox", "medium", Loc.T("File Box"), Loc.T("Shared Atrium Boxes folder; returns files to Desktop on exit or removal"), "Productivity"),
+        new("filebox", "large", Loc.T("File Box"), Loc.T("Large box or external folder; dock at screen edges to auto-hide"), "Productivity"),
         new("photos", "small", Loc.T("Photos"), Loc.T("One from your Pictures folder"), "Photos"),
         new("photos", "medium", Loc.T("Photos"), Loc.T("Changes every 10 minutes"), "Photos"),
         new("battery", "small", Loc.T("Battery"), Loc.T("Battery ring"), "System"),
@@ -466,5 +469,50 @@ public sealed partial class MainWindow
                 lock (_tileLock) { _tilesBusy = false; }
             }
         }
+    }
+
+    private static string ResolveLocalAtriumBoxesDir()
+    {
+        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        if (!string.IsNullOrEmpty(desktop) && desktop.Length >= 2 && desktop[1] == ':')
+        {
+            bool sameDrive = !string.IsNullOrEmpty(docs) && docs.Length >= 2 && docs[1] == ':' &&
+                char.ToUpperInvariant(desktop[0]) == char.ToUpperInvariant(docs[0]);
+            if (!sameDrive)
+            {
+                string? parent = Path.GetDirectoryName(desktop.TrimEnd(Path.DirectorySeparatorChar));
+                if (!string.IsNullOrEmpty(parent)) return Path.Combine(parent, "Atrium Boxes");
+            }
+        }
+        return string.IsNullOrEmpty(docs) ? "" : Path.Combine(docs, "Atrium Boxes");
+    }
+
+    private async Task OpenFileBoxStorageAsync()
+    {
+        if (_updatesClosed || _session.Closed) return;
+        string? error = await _client.OpenFileBoxStorageAsync();
+        if (error == null) return;
+        string dir = ResolveLocalAtriumBoxesDir();
+        if (string.IsNullOrEmpty(dir)) return;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            WidgetHint.Text = ex.Message;
+            WidgetHint.Visibility = Visibility.Visible;
+        }
+    }
+
+    private async Task ReturnAllFileBoxFilesAsync()
+    {
+        if (_updatesClosed || _session.Closed) return;
+        string? error = await _client.ReturnAllFileBoxFilesAsync();
+        if (_updatesClosed || _session.Closed) return;
+        WidgetHint.Text = error ?? Loc.T("Returning all managed File Box files to Desktop.");
+        WidgetHint.Visibility = Visibility.Visible;
     }
 }

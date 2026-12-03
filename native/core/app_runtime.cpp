@@ -149,11 +149,22 @@ void MakeExtras(HINSTANCE instance)
 void BindNoteAndWidgetCallbacks()
 {
     g_app.widgets->onStatusRequest = UpdateStatus;
+    g_app.widgets->onNotice = [](const std::wstring& title, const std::wstring& body) {
+        if (g_app.notes)
+            g_app.notes->Post(Notice{.source = L"atrium", .app = L"Atrium", .title = title, .body = body});
+    };
     g_app.widgets->menu = g_app.menu.get();
     g_app.widgets->onAddWidgets = [] { OpenSettings(L"widgets"); };
     g_app.widgets->onCalendar = [] {
         if (!g_app.calendar->Visible())
             ToggleCalendar();
+    };
+    g_app.widgets->onSyncDesktopSystemIcons = [](const std::vector<DesktopSystemIcon>& desired) {
+        if (!g_app.chrome)
+            return;
+        g_app.chrome->SyncDesktopSystemIcons(desired);
+        if (g_app.chrome->HasGuardedChanges())
+            EnsureGuard(g_app.guard);
     };
     g_app.notes->bellRect = [] { return ActiveBar().EntryRect(L"#notify"); };
     g_app.notes->barRect = [] { return ActiveBar().BarRect(); };
@@ -433,6 +444,10 @@ AppMenuEnv MenuEnv()
         SetBarModule,
         SetWidgetsModule,
         SetStageManager,
+        [] {
+            if (g_app.widgets && g_app.widgetsOn)
+                g_app.widgets->AddFileBox();
+        },
     };
 }
 
@@ -683,6 +698,8 @@ void ShutdownApp(HANDLE mutex, std::thread& startupThread)
     }
     g_app.lifecycle.reset(), g_app.server.reset(), g_app.updates.reset(), g_app.listener.reset();
     g_app.wechat.reset(), g_app.feishu.reset(), g_app.usb.reset();
+    if (g_app.sessionEnding && g_app.widgets)
+        g_app.widgets->SetSkipStashOnExit(true);
     g_app.notes.reset(), g_app.widgets.reset(), g_app.calendar.reset(), g_app.control.reset();
     g_app.trayPanel.reset(), g_app.tray.reset(), g_app.start.reset();
     g_app.menu.reset(), g_app.preview.reset();

@@ -36,6 +36,7 @@ bool CheckMinuteRefreshPolicy()
         {WidgetKind::Weather, false, "Weather does not need minute refresh"},
         {WidgetKind::Bluetooth, false, "Bluetooth does not need minute refresh"},
         {WidgetKind::Network, false, "Network does not need minute refresh"},
+        {WidgetKind::FileBox, false, "FileBox does not need minute refresh"},
     };
     return std::ranges::all_of(cases, [](const Case& c) { return Require(WidgetNeedsMinuteRefresh(c.kind) == c.expected, c.name); });
 }

@@ -5,6 +5,8 @@ $sourceUninstall = Join-Path $project 'tools\Uninstall.ps1'
 $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $fixtureRoot = Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('Atrium-uninstall-tests-' + [Guid]::NewGuid().ToString('N'))
+$testRegRoot = 'HKCU:\Software\AtriumTest\UninstallSysIcons-' + [Guid]::NewGuid().ToString('N')
+$defaultSystemState = Join-Path $fixtureRoot 'unused-system.json'
 $stubSourcePath = Join-Path $fixtureRoot 'UninstallStub.cs'
 $stubExe = Join-Path $fixtureRoot 'stub.exe'
 
@@ -34,9 +36,14 @@ function Wait-Log([string]$LogPath, [string]$Pattern) {
     }
     throw "Timed out waiting for log pattern: $Pattern"
 }
-function Invoke-Uninstaller([string]$InstallDir, [string]$LegacyManifestPath = '') {
+function Invoke-Uninstaller([string]$InstallDir, [string]$LegacyManifestPath = '', [string]$SystemStatePath = '', [string]$HideRegPath = '') {
     $script = Join-Path $InstallDir 'Uninstall.ps1'
-    $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", '-Confirmed', '-Quiet')
+    $stateArg = if ($SystemStatePath) { $SystemStatePath } else { $defaultSystemState }
+    $regArg = if ($HideRegPath) { $HideRegPath } else { $testRegRoot }
+    $args = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", '-Confirmed', '-Quiet',
+        '-SystemStatePath', "`"$stateArg`"", '-HideDesktopIconsRegPath', "`"$regArg`""
+    )
     if ($LegacyManifestPath) { $args += @('-LegacyManifestPath', "`"$LegacyManifestPath`"") }
     $psi = New-Object System.Diagnostics.ProcessStartInfo($ps51, ($args -join ' '))
     $psi.UseShellExecute = $false; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
@@ -391,8 +398,10 @@ static class UninstallStub
         [void]$tracked.Add($coreProc); [void]$tracked.Add($setProc)
         Wait-Log $log 'c5:core:ready'; Wait-Log $log 'c5:settings:ready'
         $uScript = Join-Path $inst 'Uninstall.ps1'
-        $uProc = Start-Process -FilePath $ps51 -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$uScript`"",
-            '-Confirmed', '-Quiet') -RedirectStandardError $uErrLog -WindowStyle Hidden -PassThru
+        $uProc = Start-Process -FilePath $ps51 -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$uScript`"", '-Confirmed', '-Quiet',
+            '-SystemStatePath', "`"$defaultSystemState`"", '-HideDesktopIconsRegPath', "`"$testRegRoot`""
+        ) -RedirectStandardError $uErrLog -WindowStyle Hidden -PassThru
         [void]$tracked.Add($uProc)
         Wait-Log $log 'c5:close-for-uninstall'
         $dummy = Start-Process -FilePath $stubExe -ArgumentList '--noop' -WindowStyle Hidden -PassThru
@@ -481,9 +490,60 @@ static class UninstallStub
         foreach ($rel in $userSamples.Keys) { Assert-SameBytes (Join-Path $inst $rel) $kept[$rel] 'Case 6 (after retry)' }
     } finally { Stop-CaseProcesses $cDir $tracked }
     Write-Host 'Uninstall Case 6 passed (interrupted uninstall retained manifest + script and succeeded on retry).'
-    Write-Host 'Uninstaller regressions passed (6 cases).'
+
+    # Case 7: Leftover system.json hiddenDesktopSysIcons restored per-icon without touching pre-hidden user icons
+    $cDir = Join-Path $fixtureRoot 'case7-sysicons'; $instA = Join-Path $cDir 'Atrium-A'; $instB = Join-Path $cDir 'Atrium-B'
+    $log = Join-Path $cDir 'events.log'
+    $thisPcClsid = '{20D04FE0-3AEA-1069-A2D8-08002B30309D}'
+    $binClsid = '{645FF040-5081-101B-9F08-00AA002F954E}'
+    $userClsid = '{59031A47-3F72-44A7-89C5-5595FE6B30EE}'
+    try {
+        # 7a: sysicons-only system.json -> restores recorded This PC (1->0), ignores unknown token, leaves UserFiles (1) untouched, removes system.json
+        $regA = Join-Path $testRegRoot 'case7a'
+        New-Item -Path $regA -Force | Out-Null
+        Set-ItemProperty -LiteralPath $regA -Name $thisPcClsid -Value 1 -Type DWord -Force
+        Set-ItemProperty -LiteralPath $regA -Name $binClsid -Value 0 -Type DWord -Force
+        Set-ItemProperty -LiteralPath $regA -Name $userClsid -Value 1 -Type DWord -Force
+        $stateA = Join-Path $cDir 'system-a.json'
+        [void](Write-Utf8Bytes $stateA '{"taskbarHidden":false,"autoHide":false,"quiet":false,"hiddenDesktopSysIcons":["this-pc","bogus-token"]}')
+        Populate-Install $instA @{ tag = 'c7a'; host_class = $testHostClass; events_log = $log }
+        Write-TestManifest $instA '2.8.0'
+        $res7a = Invoke-Uninstaller $instA '' $stateA $regA
+        if ($res7a.ExitCode -ne 0) { throw "Case 7a failed (exit $($res7a.ExitCode)): $($res7a.Error)" }
+        $propsA = Get-ItemProperty -LiteralPath $regA
+        if ($propsA.$thisPcClsid -ne 0) { throw "Case 7a: This PC not restored to 0 (got $($propsA.$thisPcClsid))" }
+        if ($propsA.$binClsid -ne 0) { throw "Case 7a: Recycle Bin unexpectedly changed (got $($propsA.$binClsid))" }
+        if ($propsA.$userClsid -ne 1) { throw "Case 7a: pre-hidden UserFiles must stay 1 (got $($propsA.$userClsid))" }
+        if ($null -ne $propsA.PSObject.Properties['bogus-token']) { throw 'Case 7a: unknown token wrote a registry value' }
+        if (Test-Path -LiteralPath $stateA) { throw 'Case 7a: sysicons-only system.json was not deleted after restore' }
+
+        # 7b: mixed system.json (quiet=true + hiddenDesktopSysIcons) -> restores Recycle Bin, keeps quiet record without hiddenDesktopSysIcons
+        $regB = Join-Path $testRegRoot 'case7b'
+        New-Item -Path $regB -Force | Out-Null
+        Set-ItemProperty -LiteralPath $regB -Name $binClsid -Value 1 -Type DWord -Force
+        Set-ItemProperty -LiteralPath $regB -Name $userClsid -Value 1 -Type DWord -Force
+        $stateB = Join-Path $cDir 'system-b.json'
+        $stateBJson = '{"taskbarHidden":false,"autoHide":false,"quiet":true,' +
+            '"quietRestore":"Microsoft.QuietHoursProfile.Unrestricted","hiddenDesktopSysIcons":["recycle-bin"]}'
+        [void](Write-Utf8Bytes $stateB $stateBJson)
+        Populate-Install $instB @{ tag = 'c7b'; host_class = $testHostClass; events_log = $log }
+        Write-TestManifest $instB '2.8.0'
+        $res7b = Invoke-Uninstaller $instB '' $stateB $regB
+        if ($res7b.ExitCode -ne 0) { throw "Case 7b failed (exit $($res7b.ExitCode)): $($res7b.Error)" }
+        $propsB = Get-ItemProperty -LiteralPath $regB
+        if ($propsB.$binClsid -ne 0) { throw "Case 7b: Recycle Bin not restored to 0 (got $($propsB.$binClsid))" }
+        if ($propsB.$userClsid -ne 1) { throw "Case 7b: pre-hidden UserFiles must stay 1 (got $($propsB.$userClsid))" }
+        if (!(Test-Path -LiteralPath $stateB -PathType Leaf)) { throw 'Case 7b: mixed system.json should be retained for quiet recovery' }
+        $remB = Get-Content -LiteralPath $stateB -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($remB.quiet -ne $true -or $null -ne $remB.PSObject.Properties['hiddenDesktopSysIcons']) {
+            throw 'Case 7b: retained system.json did not clear hiddenDesktopSysIcons while preserving quiet'
+        }
+    } finally { Stop-CaseProcesses $cDir }
+    Write-Host 'Uninstall Case 7 passed (leftover hiddenDesktopSysIcons restored per-icon without touching pre-hidden user icons).'
+    Write-Host 'Uninstaller regressions passed (7 cases).'
 } finally {
     Stop-CaseProcesses $fixtureRoot
+    if (Test-Path -LiteralPath $testRegRoot) { Remove-Item -LiteralPath $testRegRoot -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }
 exit 0

@@ -19,15 +19,19 @@ param(
     [switch]$Ninja
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'ninja-deps.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root $(if ($Development) { "dist/Development/Atrium" } else { "dist/Atrium" })
 $buildDirectory = if ($Development) { 'native/build/development' } else { 'native/build/win-x64' }
 $developmentFlag = if ($Development) { 'ON' } else { 'OFF' }
 $testsFlag = if ($Tests) { 'ON' } else { 'OFF' }
+$ninjaConsole = $null
 
 Push-Location $root
 try {
+    $ninjaExe = $null
     if ($Ninja) {
+        $ninjaConsole = Enter-NinjaUtf8Console
         $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
         if (-not ($cl -and $cl.Source -match '[\\/]x64[\\/]cl\.exe$')) {
             $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -46,6 +50,7 @@ try {
                 throw 'build: x64 cl.exe not found after loading vcvars64.bat'
             }
         }
+        $ninjaExe = Find-NinjaExecutable
     }
     $cachePath = Join-Path $buildDirectory 'CMakeCache.txt'
     if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
@@ -56,12 +61,20 @@ try {
             Remove-Item -LiteralPath $buildDirectory -Recurse -Force
         }
     }
+    if ($Ninja -and (Test-Path -LiteralPath $buildDirectory -PathType Container)) {
+        $depIssue = Get-NinjaBuildDepsIssue -BuildDir $buildDirectory -NinjaExe $ninjaExe
+        if ($depIssue) {
+            Write-Host "Cleaning $buildDirectory (broken Ninja header dependencies: $depIssue)"
+            Remove-Item -LiteralPath $buildDirectory -Recurse -Force
+        }
+    }
     if ($Ninja) {
         cmake --preset win-x64-ninja -S native -B $buildDirectory "-DCMAKE_BUILD_TYPE=$Configuration" `
             "-DATRIUM_DEVELOPMENT=$developmentFlag" "-DATRIUM_BUILD_TESTS=$testsFlag"
         if ($LASTEXITCODE) { throw "cmake configure failed" }
         cmake --build $buildDirectory
         if ($LASTEXITCODE) { throw "native build failed" }
+        Assert-NinjaDepsRecorded -BuildDir $buildDirectory -NinjaExe $ninjaExe
     } else {
         cmake --preset win-x64 -S native -B $buildDirectory `
             "-DATRIUM_DEVELOPMENT=$developmentFlag" "-DATRIUM_BUILD_TESTS=$testsFlag"
@@ -130,5 +143,6 @@ try {
     Write-Host "dist ready: $dist"
 }
 finally {
+    Exit-NinjaUtf8Console $ninjaConsole
     Pop-Location
 }

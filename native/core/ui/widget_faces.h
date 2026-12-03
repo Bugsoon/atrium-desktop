@@ -5,11 +5,14 @@
 
 #include "icon_image.h"
 #include "shell/bluetooth_batteries.h"
+#include "shell/file_box_fs.h"
+#include "shell/file_box_sysicons.h"
 #include "shell/lunar.h"
 #include "shell/network_monitor.h"
 #include "shell/system_status.h"
 #include "shell/weather.h"
 #include "ui/surface.h"
+#include "ui/widget_filebox_layout.h"
 
 #include <memory>
 #include <string>
@@ -17,7 +20,7 @@
 
 namespace atrium {
 
-enum class WidgetKind { Clock, Calendar, Battery, Digital, System, Notes, Reminders, Photos, Weather, Bluetooth, Network };
+enum class WidgetKind { Clock, Calendar, Battery, Digital, System, Notes, Reminders, Photos, Weather, Bluetooth, Network, FileBox };
 enum class WidgetSize { Small, Medium, Large };
 // Glass: the bar's clear glass, its ink adapting to what shows through. Dusk: the same glass
 // dimmed by a dark veil, everything on it white (macOS's dimmed desktop widgets). Color: each
@@ -74,10 +77,22 @@ struct Reminder {
 };
 
 // A widget's own content and its editing state.
+struct BoxVisualItem {
+    std::wstring name;
+    std::wstring displayName;
+    std::wstring fullPath;
+    bool isDir = false;
+    bool isShortcut = false;
+    bool isSystemIcon = false;
+    DesktopSystemIcon systemIcon = DesktopSystemIcon::ThisPc;
+    std::shared_ptr<const IconImage> icon;
+    std::wstring iconKey;
+};
+
 struct WidgetContent {
     std::wstring text;           // notes
     std::vector<Reminder> items; // reminders
-    std::wstring folder;         // photos: the folder (empty: Pictures)
+    std::wstring folder;         // photos / filebox: folder path
     std::vector<std::wstring> cities; // world clocks: their cities (WorldCities' names; empty: the defaults)
     std::wstring photo;          // the photo shown
     std::shared_ptr<const IconImage> image; // it, cropped and scaled to the widget
@@ -86,7 +101,24 @@ struct WidgetContent {
     int item = -1;     // reminders: the item being edited
     size_t caret = 0;  // in the text being edited
     bool caretOn = true; // blinking
-    float scroll = 0;   // reminders: viewport offset, not saved
+    float scroll = 0;   // reminders / filebox: viewport offset, not saved
+    std::wstring title; // filebox: display title
+    bool managed = true;
+    BoxCollapseMode collapseMode = BoxCollapseMode::Rollup;
+    BoxSortMode sortMode = BoxSortMode::Name;
+    int edgeOrder = 0;
+    float edgePosRatio = 0.5f;
+    std::vector<BoxVisualItem> boxItems;
+    bool boxLoaded = false;
+    bool boxMissing = false;
+    int boxHoverItem = -1;
+    bool boxDragOver = false;
+    bool boxDragCopy = false;
+    float boxExpandT = 1.f;
+    float boxScrollAlpha = 0.f;
+    std::vector<StashedBoxItem> stashedItems;
+    std::vector<std::wstring> legacyManagedItems;
+    std::vector<DesktopSystemIcon> systemIcons;
 };
 
 // What every widget may show.
@@ -117,5 +149,7 @@ float ReminderScrollMax(const WidgetContent& content, WidgetSize size);
 // Paints the content over the widget's glass (the face and the ink of `material` included).
 void PaintWidget(Canvas& c, WidgetKind kind, WidgetSize size, WidgetMaterial material, const WidgetContent& content, const WidgetWorld& world,
                  std::vector<WidgetHit>& hits);
+void PaintFileBoxSized(Canvas& c, WidgetSize size, WidgetMaterial material, const WidgetContent& content, const WidgetWorld& world, float fw, float fh,
+                       std::vector<WidgetHit>& hits);
 
 } // namespace atrium

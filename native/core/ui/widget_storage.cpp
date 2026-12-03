@@ -4,6 +4,7 @@
 #include "localization.h"
 #include "log.h"
 #include "settings.h"
+#include "win32_path.h"
 #include "../posted.h"
 
 #include <shlobj.h>
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <unordered_set>
 
 namespace json = winrt::Windows::Data::Json;
 
@@ -34,7 +36,7 @@ struct KindName {
 const KindName kKinds[] = {{WidgetKind::Clock, L"clock"},         {WidgetKind::Calendar, L"calendar"}, {WidgetKind::Battery, L"battery"},
                            {WidgetKind::Digital, L"digital"},     {WidgetKind::System, L"system"},     {WidgetKind::Notes, L"notes"},
                            {WidgetKind::Reminders, L"reminders"}, {WidgetKind::Photos, L"photos"},     {WidgetKind::Weather, L"weather"},
-                           {WidgetKind::Bluetooth, L"bluetooth"}, {WidgetKind::Network, L"network"}};
+                           {WidgetKind::Bluetooth, L"bluetooth"}, {WidgetKind::Network, L"network"},   {WidgetKind::FileBox, L"filebox"}};
 
 } // namespace
 
@@ -113,6 +115,59 @@ std::vector<Reminder> ParseReminderItems(const json::JsonObject& e)
     return items;
 }
 
+std::vector<StashedBoxItem> ParseStashedItems(const json::JsonObject& e)
+{
+    std::vector<StashedBoxItem> out;
+    if (!e.HasKey(L"stashed") || e.GetNamedValue(L"stashed").ValueType() != json::JsonValueType::Array)
+        return out;
+    for (const auto& sv : e.GetNamedArray(L"stashed")) {
+        if (sv.ValueType() != json::JsonValueType::Object)
+            continue;
+        json::JsonObject so = sv.GetObject();
+        StashedBoxItem item{std::wstring(so.GetNamedString(L"desktop", L"")), std::wstring(so.GetNamedString(L"box", L""))};
+        if (IsSafeFileNameSegment(item.desktopName) && IsSafeFileNameSegment(item.boxName))
+            out.push_back(std::move(item));
+    }
+    return out;
+}
+
+std::vector<std::wstring> ParseManagedItems(const json::JsonObject& e)
+{
+    std::vector<std::wstring> out;
+    if (!e.HasKey(L"managedItems") || e.GetNamedValue(L"managedItems").ValueType() != json::JsonValueType::Array)
+        return out;
+    for (const auto& mv : e.GetNamedArray(L"managedItems")) {
+        if (mv.ValueType() != json::JsonValueType::String)
+            continue;
+        std::wstring name(mv.GetString());
+        if (!IsSafeFileNameSegment(name))
+            continue;
+        const std::wstring key = FoldCase(name);
+        if (std::ranges::none_of(out, [&](const std::wstring& cur) { return FoldCase(cur) == key; }))
+            out.push_back(std::move(name));
+    }
+    return out;
+}
+
+std::vector<DesktopSystemIcon> ParseSystemIcons(const json::JsonObject& e)
+{
+    std::vector<DesktopSystemIcon> out;
+    if (!e.HasKey(L"systemIcons") || e.GetNamedValue(L"systemIcons").ValueType() != json::JsonValueType::Array)
+        return out;
+    for (const auto& sv : e.GetNamedArray(L"systemIcons")) {
+        if (sv.ValueType() != json::JsonValueType::Object)
+            continue;
+        const json::JsonObject so = sv.GetObject();
+        const auto parsed = ParseDesktopSystemIconId(std::wstring(so.GetNamedString(L"id", L"")));
+        if (!parsed.has_value())
+            continue;
+        if (std::ranges::any_of(out, [&](DesktopSystemIcon cur) { return cur == *parsed; }))
+            continue;
+        out.push_back(*parsed);
+    }
+    return out;
+}
+
 WidgetContent ParseWidgetContent(const json::JsonObject& e)
 {
     WidgetContent content;
@@ -120,7 +175,96 @@ WidgetContent ParseWidgetContent(const json::JsonObject& e)
     content.folder = e.GetNamedString(L"folder", L"");
     content.cities = ParseCityList(e);
     content.items = ParseReminderItems(e);
+    content.title = ClampText(std::wstring(e.GetNamedString(L"title", L"")), kMaxBoxTitle);
+    content.managed = e.GetNamedBoolean(L"managed", true);
+    content.collapseMode = ParseBoxCollapseMode(std::wstring(e.GetNamedString(L"collapseMode", L"rollup")));
+    content.sortMode = ParseBoxSortMode(std::wstring(e.GetNamedString(L"sortMode", L"name")));
+    content.edgeOrder = int(e.GetNamedNumber(L"edgeOrder", 0));
+    content.edgePosRatio = std::clamp(float(e.GetNamedNumber(L"edgePosRatio", 0.5)), 0.f, 1.f);
+    content.stashedItems = ParseStashedItems(e);
+    content.legacyManagedItems = ParseManagedItems(e);
+    content.systemIcons = ParseSystemIcons(e);
     return content;
+}
+
+json::JsonArray SerializeStashedItems(const std::vector<StashedBoxItem>& items)
+{
+    json::JsonArray arr;
+    for (const StashedBoxItem& item : items) {
+        json::JsonObject so;
+        so.SetNamedValue(L"desktop", json::JsonValue::CreateStringValue(item.desktopName));
+        so.SetNamedValue(L"box", json::JsonValue::CreateStringValue(item.boxName));
+        arr.Append(so);
+    }
+    return arr;
+}
+
+bool MergeStashedItems(std::vector<StashedBoxItem>& dst, const std::vector<StashedBoxItem>& add)
+{
+    bool modified = false;
+    for (const StashedBoxItem& item : add) {
+        const std::wstring key = FoldCase(item.desktopName);
+        if (std::ranges::none_of(dst, [&](const StashedBoxItem& cur) { return FoldCase(cur.desktopName) == key; })) {
+            dst.push_back(item);
+            modified = true;
+        }
+    }
+    return modified;
+}
+
+bool StashUnplacedManagedBox(std::wstring& raw, std::vector<std::wstring>& boxDirsToPrune)
+{
+    json::JsonObject e{nullptr};
+    WidgetKind k;
+    if (!json::JsonObject::TryParse(raw, e) || !ParseKind(std::wstring(e.GetNamedString(L"kind", L"")), k) || k != WidgetKind::FileBox)
+        return false;
+    if (!e.GetNamedBoolean(L"managed", true))
+        return false;
+    const std::wstring folder = NormalizeBoxFolderPath(std::wstring(e.GetNamedString(L"folder", L"")));
+    if (folder.empty())
+        return false;
+    const BoxStashResult stashed = StashFolderFilesToDesktop(folder);
+    if (stashed.skipped == 0)
+        boxDirsToPrune.push_back(folder);
+    if (stashed.moved <= 0)
+        return false;
+    std::vector<StashedBoxItem> existing = ParseStashedItems(e);
+    if (!MergeStashedItems(existing, stashed.items))
+        return false;
+    e.SetNamedValue(L"stashed", SerializeStashedItems(existing));
+    raw = std::wstring(e.Stringify());
+    return true;
+}
+
+bool RestoreUnplacedManagedBox(std::wstring& raw, const std::wstring& root)
+{
+    json::JsonObject e{nullptr};
+    WidgetKind k;
+    if (!json::JsonObject::TryParse(raw, e) || !ParseKind(std::wstring(e.GetNamedString(L"kind", L"")), k) || k != WidgetKind::FileBox)
+        return false;
+    if (!e.GetNamedBoolean(L"managed", true))
+        return false;
+    const std::vector<StashedBoxItem> stashed = ParseStashedItems(e);
+    if (stashed.empty())
+        return false;
+    std::wstring folder = NormalizeBoxFolderPath(std::wstring(e.GetNamedString(L"folder", L"")));
+    if (folder.empty() || (!root.empty() && IsSamePath(folder, root))) {
+        const std::wstring title = std::wstring(e.GetNamedString(L"title", L""));
+        folder = EnsureManagedBoxDir(title.empty() ? Tr(L"File Box") : title, root);
+        if (!folder.empty())
+            e.SetNamedValue(L"folder", json::JsonValue::CreateStringValue(folder));
+    }
+    if (folder.empty())
+        return false;
+    const BoxRestoreResult res = RestoreBoxFilesFromDesktop(folder, stashed);
+    if (res.remainingItems.size() == stashed.size() && res.succeeded <= 0)
+        return false;
+    if (res.remainingItems.empty())
+        e.Remove(L"stashed");
+    else
+        e.SetNamedValue(L"stashed", SerializeStashedItems(res.remainingItems));
+    raw = std::wstring(e.Stringify());
+    return true;
 }
 
 json::JsonObject SerializeWidget(WidgetKind kind, WidgetSize size, int col, int row, const WidgetContent& c)
@@ -144,8 +288,28 @@ json::JsonObject SerializeWidget(WidgetKind kind, WidgetSize size, int col, int 
         }
         e.SetNamedValue(L"items", items);
     }
-    if (kind == WidgetKind::Photos && !c.folder.empty())
+    if ((kind == WidgetKind::Photos || kind == WidgetKind::FileBox) && !c.folder.empty())
         e.SetNamedValue(L"folder", json::JsonValue::CreateStringValue(c.folder));
+    if (kind == WidgetKind::FileBox) {
+        if (!c.title.empty())
+            e.SetNamedValue(L"title", json::JsonValue::CreateStringValue(c.title));
+        e.SetNamedValue(L"managed", json::JsonValue::CreateBooleanValue(c.managed));
+        e.SetNamedValue(L"collapseMode", json::JsonValue::CreateStringValue(BoxCollapseModeName(c.collapseMode)));
+        e.SetNamedValue(L"sortMode", json::JsonValue::CreateStringValue(BoxSortModeName(c.sortMode)));
+        e.SetNamedValue(L"edgeOrder", json::JsonValue::CreateNumberValue(c.edgeOrder));
+        e.SetNamedValue(L"edgePosRatio", json::JsonValue::CreateNumberValue(c.edgePosRatio));
+        if (!c.stashedItems.empty())
+            e.SetNamedValue(L"stashed", SerializeStashedItems(c.stashedItems));
+        if (!c.systemIcons.empty()) {
+            json::JsonArray sysIcons;
+            for (DesktopSystemIcon icon : c.systemIcons) {
+                json::JsonObject so;
+                so.SetNamedValue(L"id", json::JsonValue::CreateStringValue(DesktopSystemIconId(icon)));
+                sysIcons.Append(so);
+            }
+            e.SetNamedValue(L"systemIcons", sysIcons);
+        }
+    }
     if (!c.cities.empty()) {
         json::JsonArray cities;
         for (const std::wstring& city : c.cities)
@@ -251,7 +415,7 @@ bool DesktopWidgets::ParseNames(const std::wstring& kind, const std::wstring& si
 
 // ---- grid --------------------------------------------------------------------
 
-RECT DesktopWidgets::WorkArea() const
+RECT DesktopWidgets::DrawerWorkArea() const
 {
     MONITORINFO mi{sizeof(mi)};
     HMONITOR m = monitor_;
@@ -259,13 +423,20 @@ RECT DesktopWidgets::WorkArea() const
         m = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
         GetMonitorInfoW(m, &mi);
     }
-    RECT wa = mi.rcWork;
-    const LONG room = LONG(std::lround(90 * PopupScale(wa)));
-    switch (barEdge_) {
-    case BarEdge::Top: wa.top = std::min(wa.bottom, wa.top + room); break;
-    case BarEdge::Left: wa.left = std::min(wa.right, wa.left + room); break;
-    case BarEdge::Right: wa.right = std::max(wa.left, wa.right - room); break;
-    default: wa.bottom = std::max(wa.top, wa.bottom - room); break;
+    return mi.rcWork;
+}
+
+RECT DesktopWidgets::WorkArea() const
+{
+    RECT wa = DrawerWorkArea();
+    if (barVisible_) {
+        const LONG room = LONG(std::lround(90 * PopupScale(wa)));
+        switch (barEdge_) {
+        case BarEdge::Top: wa.top = std::min(wa.bottom, wa.top + room); break;
+        case BarEdge::Left: wa.left = std::min(wa.right, wa.left + room); break;
+        case BarEdge::Right: wa.right = std::max(wa.left, wa.right - room); break;
+        default: wa.bottom = std::max(wa.top, wa.bottom - room); break;
+        }
     }
     const LONG strip = LONG(std::lround(kStageStripW * PopupScale(wa)));
     if (stageSide_ < 0)
@@ -273,6 +444,17 @@ RECT DesktopWidgets::WorkArea() const
     else if (stageSide_ > 0)
         wa.right = std::max(wa.left, wa.right - strip);
     return wa;
+}
+
+BottomDockAvoidance DesktopWidgets::CurrentBottomDockAvoidance() const
+{
+    BottomDockAvoidance dock;
+    dock.hasBottomBar = barVisible_ && barEdge_ == BarEdge::Bottom;
+    if (dock.hasBottomBar) {
+        dock.barRectPx = barRectPx_;
+        dock.baseBarWidthPx = baseBarWidthPx_;
+    }
+    return dock;
 }
 
 float DesktopWidgets::Scale() const { return PopupScale(WorkArea()); }
@@ -314,8 +496,8 @@ bool DesktopWidgets::Fits(int col, int row, WidgetSize size, const Widget* excep
     if (col < 0 || row < 0 || col + WidgetCols(size) > Cols() || row + WidgetRows(size) > Rows())
         return false;
     return std::ranges::none_of(widgets_, [&](const auto& w) {
-        return w.get() != except && col < w->col + WidgetCols(w->size) && w->col < col + WidgetCols(size) && row < w->row + WidgetRows(w->size) &&
-               w->row < row + WidgetRows(size);
+        return w.get() != except && !IsEdgeDrawer(*w) && col < w->col + WidgetCols(w->size) && w->col < col + WidgetCols(size) &&
+               row < w->row + WidgetRows(w->size) && w->row < row + WidgetRows(size);
     });
 }
 
@@ -342,6 +524,10 @@ bool DesktopWidgets::AddLoadedWidget(WidgetKind kind, WidgetSize size, int col, 
 {
     if (!WidgetSupports(kind, size))
         size = WidgetSize::Small;
+    if (kind == WidgetKind::FileBox && IsEdgeDrawerMode(content.collapseMode)) {
+        Create(kind, size, col, row).content = content;
+        return true;
+    }
     if (!Fits(col, row, size, nullptr) && !FreeCellNear(float(col), float(row), size, nullptr, col, row))
         return false; // no room left on this screen
     Create(kind, size, col, row).content = content;
@@ -353,6 +539,7 @@ bool DesktopWidgets::LoadFromJson(const std::wstring& text)
     json::JsonObject o{nullptr};
     if (!json::JsonObject::TryParse(text, o) || !o.HasKey(L"widgets") || o.GetNamedValue(L"widgets").ValueType() != json::JsonValueType::Array)
         return false;
+    drawerAutoAlign_ = o.GetNamedBoolean(L"drawerAutoAlign", true);
     for (const auto& v : o.GetNamedArray(L"widgets")) {
         if (v.ValueType() != json::JsonValueType::Object)
             continue;
@@ -381,12 +568,15 @@ void DesktopWidgets::Load()
 {
     widgets_.clear();
     unplaced_.clear();
-    std::wstring text = ReadTextFile(LayoutPath());
+    const std::wstring path = LayoutPath();
+    std::wstring text = ReadTextFile(path);
     bool read = false;
     if (!text.empty()) {
         read = LoadFromJson(text);
-        if (!read)
-            Log(L"widgets: %s is not valid, starting afresh", LayoutPath().c_str());
+        if (!read) {
+            const bool backedUp = BackupCorruptSettings(path, 3);
+            Log(L"widgets: %s is not valid (backup=%d), starting afresh", path.c_str(), int(backedUp));
+        }
     }
     if (!read)
         LoadDefaults();
@@ -401,12 +591,124 @@ void DesktopWidgets::Save() const
         if (json::JsonObject e{nullptr}; json::JsonObject::TryParse(s, e))
             list.Append(e);
     json::JsonObject o;
+    o.SetNamedValue(L"drawerAutoAlign", json::JsonValue::CreateBooleanValue(drawerAutoAlign_));
     o.SetNamedValue(L"widgets", list);
     if (!WriteTextFile(LayoutPath(), std::wstring(o.Stringify())))
         Log(L"widgets: could not save the layout");
 }
 
 void DesktopWidgets::SaveSoon() { SetTimer(host_, kSaveTimer, kSaveMs, nullptr); }
+
+void DesktopWidgets::MigrateLegacyManagedBoxes()
+{
+    const bool anyManaged = std::ranges::any_of(widgets_, [](const auto& w) { return w->kind == WidgetKind::FileBox && w->content.managed; });
+    if (!anyManaged)
+        return;
+    const std::wstring root = AtriumBoxesRootDir();
+    if (root.empty())
+        return;
+
+    bool changed = false;
+    for (auto& w : widgets_) {
+        if (w->kind != WidgetKind::FileBox || !w->content.managed)
+            continue;
+        const std::wstring cur = NormalizeBoxFolderPath(w->content.folder);
+        const bool isFlatOrEmpty = cur.empty() || IsSamePath(cur, root);
+        if (isFlatOrEmpty) {
+            const std::wstring title = w->content.title.empty() ? Tr(L"File Box") : w->content.title;
+            const std::wstring boxDir = EnsureManagedBoxDir(title, root);
+            if (boxDir.empty())
+                continue;
+            if (!w->content.legacyManagedItems.empty() && IsSamePath(cur, root)) {
+                std::vector<std::wstring> sources;
+                sources.reserve(w->content.legacyManagedItems.size());
+                for (const std::wstring& name : w->content.legacyManagedItems) {
+                    if (!IsSafeFileNameSegment(name))
+                        continue;
+                    const std::wstring src = root + L"\\" + name;
+                    if (GetFileAttributesW(src.c_str()) != INVALID_FILE_ATTRIBUTES)
+                        sources.push_back(src);
+                }
+                if (!sources.empty()) {
+                    const BoxTransferResult moved = TransferFilesToFolder(sources, boxDir, false);
+                    Log(L"filebox: migrated %d/%zu flat item(s) -> %s", moved.succeeded, sources.size(), boxDir.c_str());
+                }
+            }
+            w->content.folder = boxDir;
+            w->content.legacyManagedItems.clear();
+            changed = true;
+        } else if (!w->content.legacyManagedItems.empty()) {
+            w->content.legacyManagedItems.clear();
+            changed = true;
+        }
+    }
+    if (changed)
+        Save();
+}
+
+void DesktopWidgets::StashManagedBoxesToDesktop()
+{
+    bool anyChanged = false;
+    std::vector<std::wstring> boxDirsToPrune;
+
+    for (auto& w : widgets_) {
+        if (w->kind != WidgetKind::FileBox || !w->content.managed || w->content.folder.empty())
+            continue;
+        const BoxStashResult stashed = StashFolderFilesToDesktop(w->content.folder);
+        if (stashed.moved > 0 && MergeStashedItems(w->content.stashedItems, stashed.items))
+            anyChanged = true;
+        if (stashed.moved > 0 || stashed.skipped > 0)
+            Log(L"filebox: stashed %d item(s) to desktop (skipped %d) from %s", stashed.moved, stashed.skipped, w->content.folder.c_str());
+        if (stashed.skipped == 0)
+            boxDirsToPrune.push_back(w->content.folder);
+    }
+
+    // Also stash managed FileBoxes currently parked in unplaced_ (e.g. after unplugging a larger display).
+    for (std::wstring& raw : unplaced_) {
+        if (StashUnplacedManagedBox(raw, boxDirsToPrune))
+            anyChanged = true;
+    }
+
+    if (anyChanged)
+        Save();
+    for (const std::wstring& dir : boxDirsToPrune)
+        RemoveEmptyBoxDirectory(dir);
+    const std::wstring root = AtriumBoxesRootDir();
+    if (!root.empty())
+        RemoveEmptyBoxDirectory(root);
+}
+
+void DesktopWidgets::RestoreStashedBoxesFromDesktop()
+{
+    bool anyChanged = false;
+    const std::wstring root = AtriumBoxesRootDir();
+
+    for (auto& w : widgets_) {
+        if (w->kind != WidgetKind::FileBox || !w->content.managed || w->content.stashedItems.empty())
+            continue;
+        if (w->content.folder.empty() || (!root.empty() && IsSamePath(w->content.folder, root))) {
+            const std::wstring title = w->content.title.empty() ? Tr(L"File Box") : w->content.title;
+            w->content.folder = EnsureManagedBoxDir(title, root);
+        }
+        if (w->content.folder.empty())
+            continue;
+        const BoxRestoreResult res = RestoreBoxFilesFromDesktop(w->content.folder, w->content.stashedItems);
+        if (res.remainingItems.size() != w->content.stashedItems.size() || res.succeeded > 0) {
+            w->content.stashedItems = res.remainingItems;
+            anyChanged = true;
+        }
+        if (res.succeeded > 0 || res.failed > 0)
+            Log(L"filebox: restored %d item(s) from desktop (failed %d) -> %s", res.succeeded, res.failed, w->content.folder.c_str());
+    }
+
+    for (std::wstring& raw : unplaced_) {
+        if (RestoreUnplacedManagedBox(raw, root))
+            anyChanged = true;
+    }
+
+    if (anyChanged)
+        Save();
+}
 
 // ---- photos ------------------------------------------------------------------
 

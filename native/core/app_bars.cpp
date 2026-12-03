@@ -133,7 +133,7 @@ void ApplyDesktopAndSystemSettings(const Settings& s)
         g_app.chrome->SetTaskbarClear(s.hideTaskbarKeepWindow);
         g_app.chrome->SetTaskbarHidden(s.bar && s.hideTaskbar);
         g_app.chrome->SetBannersHidden(s.bar && s.hideBanners);
-        if ((s.bar && (s.hideTaskbar || s.hideBanners)) || s.trayHost)
+        if ((s.bar && (s.hideTaskbar || s.hideBanners)) || s.trayHost || g_app.chrome->HasGuardedChanges())
             EnsureGuard(g_app.guard);
     }
 }
@@ -154,6 +154,24 @@ Messenger ItemMessenger(const TaskItem& t, const PinnedApp& pin, std::wstring& e
             return Messenger::QQ;
     }
     return Messenger::None;
+}
+
+void SyncWidgetBarMetrics()
+{
+    if (!g_app.widgets)
+        return;
+    const HMONITOR desktopMon = ResolveDisplay(ConnectedDisplays(), g_app.desktopDisplay);
+    Bar* matched = nullptr;
+    if (g_app.bar) {
+        ForBars([&](Bar& bar) {
+            if (!matched && bar.Visible() && bar.Monitor() == desktopMon)
+                matched = &bar;
+        });
+    }
+    const bool barVisible = g_app.barOn.value_or(g_app.displaySettings.bar) && matched != nullptr;
+    const RECT barRect = barVisible ? matched->BarRect() : RECT{};
+    const int baseW = barVisible ? matched->BaseBarWidthPx() : 0;
+    g_app.widgets->SetBarMetrics(barVisible, ParseBarEdge(g_app.displaySettings.barEdge), barRect, baseW);
 }
 
 } // namespace
@@ -186,6 +204,7 @@ void ApplySettings(const Settings& s)
         if (!s.bar)
             CloseBarPopups();
         ForBars([&](Bar& bar) { bar.SetVisible(s.bar); });
+        SyncWidgetBarMetrics();
         Log(L"modules: bar %s", s.bar ? L"on" : L"off");
     }
 }
@@ -271,7 +290,10 @@ void ConfigureBar(Bar& bar)
             g_app.preview->Refresh(bar.Items());
     };
     bar.onCloseRequest = [] { PostMessageW(g_app.host, WM_CLOSE, 0, 0); };
-    bar.onDropLayoutChanged = [] { SyncDesktopDropBars(); };
+    bar.onDropLayoutChanged = [] {
+        SyncDesktopDropBars();
+        SyncWidgetBarMetrics();
+    };
 }
 
 // The bar's items, lit for attention also where an app's tray icon flashes (QQ and WeChat flash
@@ -352,9 +374,9 @@ void SyncDisplayBars(const Settings& settings, bool refresh, bool workAreaOnly)
         bar.SetVisible(settings.bar);
     });
     const BarEdge edge = ParseBarEdge(settings.barEdge);
-    g_app.widgets->SetBarEdge(edge);
     g_app.stage->SetBarEdge(edge);
     g_app.notes->PanelsChanged();
+    SyncWidgetBarMetrics();
     SyncDesktopDropBars();
 }
 
@@ -376,6 +398,7 @@ void UpdateDesktopMonitor(bool notify)
     const HMONITOR desktop = ResolveDisplay(ConnectedDisplays(), g_app.desktopDisplay);
     g_app.widgets->SetMonitor(desktop, true);
     g_app.stage->SetMonitor(desktop, true);
+    SyncWidgetBarMetrics();
     if (notify)
         g_app.notes->PanelsChanged();
 }

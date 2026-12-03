@@ -40,5 +40,16 @@
                 </local:SegmentTrack>
             </StackPanel>
         </StackPanel>
+        <StackPanel>
+            <TextBlock Text="File Box storage" Style="{StaticResource SectionStyle}" />
+            <StackPanel Style="{StaticResource FlatRowStyle}" Spacing="8">
+                <TextBlock Text="Managed File Boxes store files in Atrium Boxes and return them to Desktop on exit or removal."
+                           TextWrapping="Wrap" Style="{StaticResource RowNoteStyle}" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="OpenStorageButton" Content="Open Storage Folder" Click="OnOpenStorageClick" />
+                    <Button x:Name="ReturnAllBoxesButton" Content="Return All Boxes to Desktop" Click="OnReturnAllBoxesClick" />
+                </StackPanel>
+            </StackPanel>
+        </StackPanel>
     </StackPanel>
 </UserControl>

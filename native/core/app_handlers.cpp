@@ -211,8 +211,23 @@ void HandleStatusMessage(LPARAM l)
 
 LRESULT HandleAddWidgetMessage(WPARAM w, LPARAM l)
 {
-    const bool valid = w <= WPARAM(WidgetKind::Network) && l >= 0 && l <= LPARAM(WidgetSize::Large);
+    const bool valid = w <= WPARAM(WidgetKind::FileBox) && l >= 0 && l <= LPARAM(WidgetSize::Large);
     return valid && g_app.widgetsOn && g_app.widgets->Add(WidgetKind(w), WidgetSize(l)) ? 1 : 0;
+}
+
+LRESULT HandleFileBoxActionMessage(WPARAM w)
+{
+    if (!g_app.widgets)
+        return 0;
+    if (w == 1) {
+        g_app.widgets->OpenManagedBoxesFolder();
+        return 1;
+    }
+    if (w == 2) {
+        g_app.widgets->ReturnAllManagedBoxesToDesktop();
+        return 1;
+    }
+    return 0;
 }
 
 void HandleCatalogMessage(bool listChanged)
@@ -349,6 +364,8 @@ bool HandleHostTimer(HWND h, WPARAM w)
         if (g_app.guard && WaitForSingleObject(g_app.guard, 0) == WAIT_OBJECT_0) {
             Log(L"guard: it went away; started again");
             EnsureGuard(g_app.guard);
+        } else if (!g_app.guard && g_app.chrome && g_app.chrome->HasGuardedChanges()) {
+            EnsureGuard(g_app.guard);
         }
         UpdateStatus();
         if (g_app.chrome)
@@ -423,6 +440,9 @@ void HandleEndSessionMessage(WPARAM w)
 {
     if (w) {
         Log(L"core: session ending");
+        g_app.sessionEnding = true;
+        if (g_app.widgets)
+            g_app.widgets->SetSkipStashOnExit(true);
         if (g_app.chrome)
             g_app.chrome->RestoreForExit();
     }
@@ -491,6 +511,7 @@ bool HandleUiAndStatusMessage(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT& resul
     case WM_ATRIUM_AGENT_DRAG_OVER: HandleAgentDragOverMessage(w); return true;
     case WM_ATRIUM_AGENT_DRAG_LEAVE: HandleAgentDragLeaveMessage(w); return true;
     case WM_ATRIUM_AGENT_DROP_FILES: HandleAgentDropFilesMessage(l); return true;
+    case WM_ATRIUM_FILEBOX_ACTION: result = HandleFileBoxActionMessage(w); return true;
     default: return false;
     }
 }

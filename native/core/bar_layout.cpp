@@ -114,6 +114,7 @@ struct Bar::LayoutMetrics {
     bool overflow = false;
 
     int barW = 0;
+    int baseBarW = 0;
     int insetX = 0;
     int insetTop = 0;
     int rise = 0;
@@ -181,9 +182,7 @@ bool Bar::ResolveLayoutTarget(RelayoutTarget& out)
 void Bar::FitAppStrip(LayoutMetrics& m, float scale, int screenW, int maxW, int rightPlates, int statusExtra)
 {
     const Settings& st = settings_;
-    const int total = int(items_.size());
-    int n = total;
-    bool more = false;
+    const int initPlate = m.plate, initGap = m.gap;
     auto padFor = [&](int p) { return (m.barH - p) / 2 + Px(4, scale); }; // ends: plate gap plus a little air
     auto contentWidth = [&](int count, int p, int g, bool overflow) {
         int slots = count + (overflow ? 1 : 0);
@@ -195,26 +194,42 @@ void Bar::FitAppStrip(LayoutMetrics& m, float scale, int screenW, int maxW, int 
             w += 2 * m.sepGap + p * rightPlates + (m.showStatus ? statusExtra : 0) + m.clockW + m.deskW + (m.rightCount - 1) * g;
         return std::max(w, m.barH * 2);
     };
-    // Too many apps: tighten the gaps, then the plates; what still does not fit
-    // goes behind the overflow entry (never silently dropped).
-    while (n > 0 && contentWidth(n, m.plate, m.gap, false) > maxW && m.gap > Px(2, scale))
-        --m.gap;
-    while (n > 0 && contentWidth(n, m.plate, m.gap, false) > maxW && m.plate > m.icon + Px(4, scale))
-        --m.plate;
-    if (contentWidth(n, m.plate, m.gap, false) > maxW) {
-        more = true;
-        while (n > 0 && contentWidth(n, m.plate, m.gap, true) > maxW)
-            --n;
-    }
+    auto fitCount = [&](int count, int& p, int& g, bool& more) {
+        int n = count;
+        p = initPlate;
+        g = initGap;
+        more = false;
+        // Too many apps: tighten the gaps, then the plates; what still does not fit
+        // goes behind the overflow entry (never silently dropped).
+        while (n > 0 && contentWidth(n, p, g, false) > maxW && g > Px(2, scale))
+            --g;
+        while (n > 0 && contentWidth(n, p, g, false) > maxW && p > m.icon + Px(4, scale))
+            --p;
+        if (contentWidth(n, p, g, false) > maxW) {
+            more = true;
+            while (n > 0 && contentWidth(n, p, g, true) > maxW)
+                --n;
+        }
+        return n;
+    };
+
+    const int total = int(items_.size());
+    const int n = fitCount(total, m.plate, m.gap, m.overflow);
     hidden_.clear();
     for (int i = n; i < total; ++i)
         hidden_.push_back(items_[size_t(i)].key);
 
     m.shownApps = n;
-    m.overflow = more;
     // Never narrower than what is always there (logo, overflow, tray, status, clock, bell).
-    m.barW = std::max(st.autoWidth ? std::min(contentWidth(n, m.plate, m.gap, more), maxW) : maxW, std::min(contentWidth(0, m.plate, m.gap, more), screenW));
+    m.barW = std::max(st.autoWidth ? std::min(contentWidth(n, m.plate, m.gap, m.overflow), maxW) : maxW,
+                      std::min(contentWidth(0, m.plate, m.gap, m.overflow), screenW));
     m.pad = padFor(m.plate);
+
+    const int pinned = int(std::ranges::count_if(items_, [](const TaskItem& t) { return t.pinned; }));
+    int bp = initPlate, bg = initGap;
+    bool bmore = false;
+    const int bn = fitCount(pinned, bp, bg, bmore);
+    m.baseBarW = std::max(st.autoWidth ? std::min(contentWidth(bn, bp, bg, bmore), maxW) : maxW, std::min(contentWidth(0, bp, bg, bmore), screenW));
 }
 
 Bar::LayoutMetrics Bar::ComputeLayoutMetrics(const RelayoutTarget& target)
@@ -471,6 +486,7 @@ void Bar::ApplyLayout(const RelayoutTarget& target, const LayoutMetrics& m)
     hmonitor_ = target.mon;
     UpdateAppBar(target.mon, target.mi.rcMonitor, m.reserve);
     scale_ = target.scale;
+    baseBarW_ = m.baseBarW;
     insetX_ = m.insetX;
     insetTop_ = m.insetTop;
     rise_ = m.rise;

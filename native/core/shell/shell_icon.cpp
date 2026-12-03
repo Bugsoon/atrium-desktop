@@ -6,6 +6,7 @@
 #include <appmodel.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <shobjidl.h>
 #include <wincodec.h>
 #include <winrt/base.h>
@@ -609,7 +610,7 @@ std::wstring PackageInstallPath(const std::wstring& family)
 
 std::string ReadSmallFile(const std::wstring& path)
 {
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return {};
     LARGE_INTEGER size{};
@@ -638,6 +639,15 @@ std::string AttributeOf(const std::string& element, const std::string& name)
     return {};
 }
 
+std::wstring BytesToWide(std::string_view s, UINT cp, DWORD flags = 0)
+{
+    const int n = s.empty() ? 0 : MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(static_cast<size_t>(std::max(n, 0)), L'\0');
+    if (n > 0)
+        MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
 // The Square44x44Logo (else Square150x150Logo) of the <Application Id="appId"> in AppxManifest.xml.
 std::wstring ManifestLogo(const std::string& manifest, const std::wstring& appId)
 {
@@ -648,18 +658,78 @@ std::wstring ManifestLogo(const std::string& manifest, const std::wstring& appId
         if (id.empty() || _wcsicmp(std::wstring(id.begin(), id.end()).c_str(), appId.c_str()) != 0)
             continue;
         std::string logo = AttributeOf(app, "Square44x44Logo");
-        if (logo.empty())
-            logo = AttributeOf(app, "Square150x150Logo");
-        const int n = MultiByteToWideChar(CP_UTF8, 0, logo.data(), int(logo.size()), nullptr, 0);
-        std::wstring wide(size_t(std::max(n, 0)), L'\0');
-        if (n > 0)
-            MultiByteToWideChar(CP_UTF8, 0, logo.data(), int(logo.size()), wide.data(), n);
-        return wide;
+        return BytesToWide(logo.empty() ? AttributeOf(app, "Square150x150Logo") : logo, CP_UTF8);
     }
     return {};
 }
 
+std::wstring DecodeIniText(const std::string& raw)
+{
+    const auto u = [&](size_t i) { return static_cast<unsigned char>(raw[i]); };
+    if (raw.size() >= 2 && u(0) == 0xFF && u(1) == 0xFE) {
+        std::wstring text((raw.size() - 2) / 2, L'\0');
+        for (size_t i = 0; i < text.size(); ++i)
+            text[i] = static_cast<wchar_t>(u(2 + i * 2) | (u(3 + i * 2) << 8));
+        return text;
+    }
+    const std::string_view bytes = std::string_view(raw).substr(raw.size() >= 3 && u(0) == 0xEF && u(1) == 0xBB && u(2) == 0xBF ? 3 : 0);
+    if (std::wstring utf8 = BytesToWide(bytes, CP_UTF8, MB_ERR_INVALID_CHARS); bytes.empty() || !utf8.empty())
+        return utf8;
+    UINT acp = 0;
+    GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&acp), sizeof(acp) / 2);
+    return BytesToWide(bytes, acp ? acp : CP_ACP);
+}
+
+std::wstring_view TrimIni(std::wstring_view s, bool unquote = false)
+{
+    const size_t a = s.find_first_not_of(L" \t\r\n");
+    s = a == std::wstring_view::npos ? std::wstring_view{} : s.substr(a, s.find_last_not_of(L" \t\r\n") - a + 1);
+    return unquote && s.size() >= 2 && s.front() == L'"' && s.back() == L'"' ? TrimIni(s.substr(1, s.size() - 2)) : s;
+}
+
+std::wstring NormalizeUrlIconFile(std::wstring_view val)
+{
+    std::wstring path(val);
+    if (path.size() >= 5 && _wcsnicmp(path.c_str(), L"file:", 5) == 0) {
+        std::wstring buf(std::max<size_t>(MAX_PATH, path.size() + 1), L'\0');
+        DWORD len = static_cast<DWORD>(buf.size());
+        path = SUCCEEDED(PathCreateFromUrlW(path.c_str(), buf.data(), &len, 0)) ? buf.substr(0, std::min<size_t>(len, buf.find(L'\0'))) : std::wstring{};
+    }
+    path = ExpandEnvPath(path);
+    std::ranges::replace(path, L'/', L'\\');
+    return path.size() > 3 && path[0] < 128 && iswalpha(path[0]) && path[1] == L':' && path[2] == L'\\' ? path : std::wstring{};
+}
+
 } // namespace
+
+UrlShortcutIconInfo ReadUrlShortcutIconInfo(const std::wstring& urlPath)
+{
+    UrlShortcutIconInfo info;
+    const std::wstring text = IsUrlShortcut(urlPath) ? DecodeIniText(ReadSmallFile(ExpandEnvPath(urlPath))) : std::wstring{};
+    bool inSection = false;
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t eol = text.find(L'\n', pos);
+        const std::wstring_view line = TrimIni(std::wstring_view(text).substr(pos, eol == std::wstring::npos ? std::wstring_view::npos : eol - pos));
+        pos = eol == std::wstring::npos ? text.size() : eol + 1;
+        if (line.size() >= 2 && line.front() == L'[' && line.back() == L']')
+            inSection = _wcsicmp(std::wstring(TrimIni(line.substr(1, line.size() - 2))).c_str(), L"InternetShortcut") == 0;
+        else if (const size_t eq = inSection && !line.empty() && line.front() != L';' && line.front() != L'#' ? line.find(L'=') : std::wstring_view::npos;
+                 eq != std::wstring_view::npos) {
+            const std::wstring key(TrimIni(line.substr(0, eq)));
+            const std::wstring_view val = TrimIni(line.substr(eq + 1), true);
+            if (_wcsicmp(key.c_str(), L"IconFile") == 0 && info.iconFile.empty())
+                info.iconFile = NormalizeUrlIconFile(val);
+            else if (_wcsicmp(key.c_str(), L"IconIndex") == 0 && !val.empty()) {
+                const std::wstring idxText(val);
+                wchar_t* end = nullptr;
+                if (const long parsed = wcstol(idxText.c_str(), &end, 10); end == idxText.c_str() + idxText.size())
+                    info.iconIndex = static_cast<int>(parsed);
+            }
+        }
+    }
+    info.hasIcon = !info.iconFile.empty();
+    return info;
+}
 
 bool LoadUnplatedPackageIcon(const std::wstring& aumid, int sizePx, IconImage& out)
 {
@@ -712,7 +782,11 @@ bool LoadShellImage(const std::wstring& parsingName, int sizePx, IconImage& out,
     if (!thumbnail && !IsVirtualShellTarget(parsingName)) {
         if (IsLink(parsingName))
             return LoadShellLinkImage(parsingName, ReadShellLinkInfo(parsingName), sizePx, out);
-        if (ExtractIconResource(AppExecutable(parsingName), 0, sizePx, out))
+        if (IsUrlShortcut(parsingName)) {
+            const UrlShortcutIconInfo info = ReadUrlShortcutIconInfo(parsingName);
+            if (info.hasIcon && ExtractIconResource(info.iconFile, info.iconIndex, sizePx, out))
+                return true;
+        } else if (ExtractIconResource(AppExecutable(parsingName), 0, sizePx, out))
             return true;
     }
     if (!ShellImage(parsingName, sizePx, out, thumbnail))

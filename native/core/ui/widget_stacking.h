@@ -31,6 +31,9 @@ struct WidgetStackPlan {
 };
 
 WidgetStackPlan ComputeWidgetStackPlan(const std::vector<StackWindow>& windows, const RECT& monitorRect, HWND fgRoot, bool fgIsOurs, bool wasShowDesktop);
+bool IsDesktopExposedAt(const std::vector<StackWindow>& windows, POINT pt, const RECT& monitorRect);
+bool IsDesktopExposedAtPoints(const std::vector<POINT>& points, const RECT& monitorRect, const std::vector<HWND>& widgetHwnds);
+bool WindowCoversScreenPoint(HWND hwnd, const RECT& rawRect, POINT pt);
 std::wstring WindowClassOf(HWND h);
 std::vector<StackWindow> CollectStackSnapshot(const std::vector<HWND>& widgetHwnds, HWND sentinelHwnd = nullptr);
 void ApplyWidgetZOrder(const std::vector<HWND>& widgetHwnds, const WidgetStackPlan& plan, HWND topmostFloorHwnd, DWORD& swpErr,

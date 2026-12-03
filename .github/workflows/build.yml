@@ -97,6 +97,9 @@ jobs:
       - name: Test lint rules
         shell: pwsh
         run: ./tools/tests/lint.tests.ps1
+      - name: Test Ninja dependency guard
+        shell: pwsh
+        run: ./tools/tests/ninja-deps.tests.ps1
       - name: Run native and settings regression checks
         shell: pwsh
         run: |

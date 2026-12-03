@@ -568,7 +568,16 @@ void PaintWidget(Canvas& c, WidgetKind kind, WidgetSize size, WidgetMaterial mat
     case WidgetKind::Weather: PaintWeatherFace(c, size, world, p, fw, fh); break;
     case WidgetKind::Bluetooth: PaintBluetooth(c, size, world, p, fw, fh); break;
     case WidgetKind::Network: PaintNetworkFace(c, size, world, p, fw, fh); break;
+    case WidgetKind::FileBox: PaintFileBoxFace(c, size, content, p, fw, fh, hits); break;
     }
+}
+
+void PaintFileBoxSized(Canvas& c, WidgetSize size, WidgetMaterial material, const WidgetContent& content, const WidgetWorld& world, float fw, float fh,
+                       std::vector<WidgetHit>& hits)
+{
+    const Pal p = Face(c, WidgetKind::FileBox, material, world, fh);
+    hits.clear();
+    PaintFileBoxFace(c, size, content, p, fw, fh, hits);
 }
 
 } // namespace atrium

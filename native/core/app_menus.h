@@ -32,6 +32,7 @@ struct AppMenuEnv {
     std::function<void(bool)> setBar;
     std::function<void(bool)> setWidgets;
     std::function<void(bool)> setStage;
+    std::function<void()> addFileBox;
 };
 
 struct AppMenuTarget {

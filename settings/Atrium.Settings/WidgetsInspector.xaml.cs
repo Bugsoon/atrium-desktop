@@ -12,6 +12,8 @@ public sealed partial class WidgetsInspector : UserControl
     private Action? _onSideChanged;
     private Action? _onMaterialChanged;
     private Action? _onChanged;
+    private Action? _onOpenStorage;
+    private Action? _onReturnAllBoxes;
 
     public WidgetsInspector()
     {
@@ -26,7 +28,9 @@ public sealed partial class WidgetsInspector : UserControl
         Action onWidgetsToggled,
         Action onSideChanged,
         Action onMaterialChanged,
-        Action onChanged)
+        Action onChanged,
+        Action onOpenStorage,
+        Action onReturnAllBoxes)
     {
         _settings = settings;
         _isLoading = isLoading;
@@ -34,6 +38,8 @@ public sealed partial class WidgetsInspector : UserControl
         _onSideChanged = onSideChanged;
         _onMaterialChanged = onMaterialChanged;
         _onChanged = onChanged;
+        _onOpenStorage = onOpenStorage;
+        _onReturnAllBoxes = onReturnAllBoxes;
     }
 
     internal void Load(BarSettings s)
@@ -73,4 +79,8 @@ public sealed partial class WidgetsInspector : UserControl
         _settings().WidgetBackdrop = tag;
         _onChanged?.Invoke();
     }
+
+    private void OnOpenStorageClick(object sender, RoutedEventArgs e) => _onOpenStorage?.Invoke();
+
+    private void OnReturnAllBoxesClick(object sender, RoutedEventArgs e) => _onReturnAllBoxes?.Invoke();
 }

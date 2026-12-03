@@ -36,6 +36,8 @@ int DesktopWidgets::GripAt(const Widget& w, POINT screen) const
 {
     if (!w.surface || !Resizable(w.kind))
         return 0;
+    if (w.kind == WidgetKind::FileBox && (IsEdgeDrawer(w) || w.content.boxExpandT < 0.95f))
+        return 0;
     RECT r = w.surface->Rect();
     int g = int(std::lround(kGrip * Scale()));
     if (screen.y < r.bottom - g || !PtInRect(&r, screen))
@@ -83,6 +85,8 @@ LRESULT DesktopWidgets::MouseActivate(const Widget& w, LPARAM lp) const
 {
     if (!Editable(w.kind) || HIWORD(lp) != WM_LBUTTONDOWN || LOWORD(lp) != HTCLIENT || !w.surface)
         return MA_NOACTIVATE;
+    if (w.kind == WidgetKind::FileBox)
+        return w.content.editing ? MA_ACTIVATE : MA_NOACTIVATE;
     POINT pt{};
     if (!GetCursorPos(&pt) || GripAt(w, pt) != 0)
         return MA_NOACTIVATE;
@@ -108,7 +112,7 @@ bool DesktopWidgets::UpdateCursor(const Widget& w, LPARAM lp, LRESULT& r) const
     return true;
 }
 
-bool DesktopWidgets::OnWindowPosChanging(WINDOWPOS* pos)
+bool DesktopWidgets::OnWindowPosChanging(const Widget&, WINDOWPOS* pos)
 {
     // Activation still gives editable widgets keyboard focus, without changing their layer.
     if (!zMoving_) {
@@ -123,6 +127,8 @@ bool DesktopWidgets::OnWindowPosChanging(WINDOWPOS* pos)
 
 bool DesktopWidgets::OnMouseWheel(Widget& w, WPARAM wp) const
 {
+    if (w.kind == WidgetKind::FileBox)
+        return const_cast<DesktopWidgets*>(this)->HandleFileBoxWheel(w, wp);
     if (w.kind != WidgetKind::Reminders)
         return false;
     w.content.scroll =
@@ -134,6 +140,8 @@ bool DesktopWidgets::OnMouseWheel(Widget& w, WPARAM wp) const
 bool DesktopWidgets::OnMouseLeave(Widget& w) const
 {
     w.tracking = false;
+    if (w.kind == WidgetKind::FileBox)
+        const_cast<DesktopWidgets*>(this)->HandleFileBoxMouseLeave(w);
     if (w.hover && !w.down) {
         w.hover = false;
         w.surface->Invalidate();
@@ -167,14 +175,21 @@ bool DesktopWidgets::OnMouseMove(Widget& w)
         TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, w.surface->Hwnd(), 0};
         w.tracking = TrackMouseEvent(&t) != FALSE;
     }
-    if (!w.hover) {
-        w.hover = true;
-        w.surface->Invalidate();
-    }
-    if (!w.down)
-        return true;
     POINT p;
     GetCursorPos(&p);
+    bool nextHover = true;
+    if (w.kind == WidgetKind::FileBox && !w.down && w.surface) {
+        const RECT cr = IsEdgeDrawer(w) ? EdgeKeepOpenRect(w.content.collapseMode, w.lastOpenHostRectPx, DrawerWorkArea()) : w.surface->Rect();
+        nextHover = PtInRect(&cr, p) != FALSE || (IsEdgeDrawer(w) && PtInRect(&w.lastTabRectPx, p) != FALSE);
+    }
+    if (w.hover != nextHover) {
+        w.hover = nextHover;
+        w.surface->Invalidate();
+    }
+    if (w.kind == WidgetKind::FileBox && !w.down)
+        HandleFileBoxMouseMove(w, p);
+    if (!w.down)
+        return true;
     if (w.resizing) {
         DragSize(w, p);
         return true;
@@ -205,6 +220,8 @@ void DesktopWidgets::FinishResize(Widget& w)
 
 void DesktopWidgets::FinishDrag(Widget& w)
 {
+    if (w.kind == WidgetKind::FileBox && HandleFileBoxFinishDrag(w))
+        return;
     // Snaps to the nearest free place of the grid and glides there.
     RECT cur = w.surface->Rect(), wa = WorkArea();
     float s = Scale();
@@ -251,6 +268,8 @@ bool DesktopWidgets::OnLButtonUpOrCapture(Widget& w, UINT m, LPARAM lp)
         else
             Activate(w);
     }
+    if (w.kind == WidgetKind::FileBox)
+        EnsureBoxHoverWatch();
     return true;
 }
 
@@ -258,7 +277,7 @@ bool DesktopWidgets::Message(Widget& w, UINT m, WPARAM wp, LPARAM lp, LRESULT& r
 {
     switch (m) {
     case WM_MOUSEACTIVATE: r = MouseActivate(w, lp); return true;
-    case WM_WINDOWPOSCHANGING: return OnWindowPosChanging(reinterpret_cast<WINDOWPOS*>(lp));
+    case WM_WINDOWPOSCHANGING: return OnWindowPosChanging(w, reinterpret_cast<WINDOWPOS*>(lp));
     case WM_MOUSEWHEEL: return OnMouseWheel(w, wp);
     case WM_SETCURSOR: return UpdateCursor(w, lp, r);
     case WM_MOUSELEAVE: return OnMouseLeave(w);
@@ -267,7 +286,7 @@ bool DesktopWidgets::Message(Widget& w, UINT m, WPARAM wp, LPARAM lp, LRESULT& r
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED: return OnLButtonUpOrCapture(w, m, lp);
     case WM_RBUTTONUP: Menu(w); return true;
-    case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONDBLCLK: return w.kind == WidgetKind::FileBox && HandleFileBoxDblClick(w, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
     case WM_RBUTTONDOWN: return true;
     case WM_CHAR:
     case WM_KEYDOWN: return w.content.editing && Key(w, m, wp);
@@ -334,6 +353,10 @@ void DesktopWidgets::Activate(Widget& w)
 
 void DesktopWidgets::Click(Widget& w, POINT content)
 {
+    if (w.kind == WidgetKind::FileBox) {
+        HandleFileBoxClick(w, content);
+        return;
+    }
     if (w.kind == WidgetKind::Notes) {
         StartEdit(w, -1);
         return;
@@ -380,7 +403,7 @@ void DesktopWidgets::StartEdit(Widget& w, int item)
         return;
     c.editing = true;
     c.item = item;
-    c.caret = w.kind == WidgetKind::Notes ? c.text.size() : c.items[size_t(item)].text.size();
+    c.caret = w.kind == WidgetKind::Notes ? c.text.size() : w.kind == WidgetKind::FileBox ? c.title.size() : c.items[size_t(item)].text.size();
     c.caretOn = true;
     if (w.kind == WidgetKind::Reminders) {
         float view = WidgetHeight(w.size) - kReminderTop - kReminderBottom;
@@ -402,21 +425,26 @@ void DesktopWidgets::EndEdit(Widget& w)
     c.editing = false;
     if (w.kind == WidgetKind::Reminders && c.item >= 0 && c.item < int(c.items.size()) && c.items[size_t(c.item)].text.empty())
         c.items.erase(c.items.begin() + c.item); // nothing was typed
+    if (w.kind == WidgetKind::FileBox && c.title.empty())
+        c.title = c.folder.empty() ? Tr(L"File Box") : FileNameOfPath(c.folder);
     c.item = -1;
     KillTimer(host_, kSaveTimer);
     Save();
+    if (IsEdgeDrawer(w))
+        LayoutEdgeDrawers(true);
     if (w.surface)
         w.surface->Invalidate();
-    PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0); // back under the windows
+    if (!IsEdgeDrawer(w))
+        PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0); // back under the windows
 }
 
 void DesktopWidgets::Insert(Widget& w, const std::wstring& s)
 {
     WidgetContent& c = w.content;
-    std::wstring& text = w.kind == WidgetKind::Notes ? c.text : c.items[size_t(c.item)].text;
-    const size_t limit = w.kind == WidgetKind::Notes ? kMaxNoteText : kMaxReminderText;
+    std::wstring& text = w.kind == WidgetKind::Notes ? c.text : w.kind == WidgetKind::FileBox ? c.title : c.items[size_t(c.item)].text;
+    const size_t limit = w.kind == WidgetKind::Notes ? kMaxNoteText : w.kind == WidgetKind::FileBox ? kMaxBoxTitle : kMaxReminderText;
     std::wstring add = s;
-    if (w.kind == WidgetKind::Reminders) // one line
+    if (w.kind == WidgetKind::Reminders || w.kind == WidgetKind::FileBox) // one line
         std::ranges::replace_if(add, [](wchar_t ch) { return ch == L'\r' || ch == L'\n'; }, L' ');
     else
         std::erase(add, L'\r');
@@ -470,6 +498,10 @@ bool DesktopWidgets::PasteClipboard(Widget& w)
 
 bool DesktopWidgets::HandleEnter(Widget& w, std::wstring& text, bool& changed)
 {
+    if (w.kind == WidgetKind::FileBox) {
+        EndEdit(w);
+        return false;
+    }
     if (w.kind == WidgetKind::Notes) {
         Insert(w, L"\n");
         changed = true;
@@ -524,7 +556,7 @@ bool DesktopWidgets::Key(Widget& w, UINT m, WPARAM wp)
     WidgetContent& c = w.content;
     if (w.kind == WidgetKind::Reminders && (c.item < 0 || c.item >= int(c.items.size())))
         return false;
-    std::wstring& text = w.kind == WidgetKind::Notes ? c.text : c.items[size_t(c.item)].text;
+    std::wstring& text = w.kind == WidgetKind::Notes ? c.text : w.kind == WidgetKind::FileBox ? c.title : c.items[size_t(c.item)].text;
     c.caret = std::min(c.caret, text.size());
     bool changed = false;
     if (m == WM_KEYDOWN) {
@@ -595,6 +627,12 @@ void DesktopWidgets::Menu(Widget& w)
 {
     if (!menu)
         return;
+    if (w.kind == WidgetKind::FileBox) {
+        POINT p;
+        GetCursorPos(&p);
+        ShowFileBoxMenu(w, p);
+        return;
+    }
     constexpr int kSmall = 1, kMedium = 2, kLarge = 3, kRemove = 4, kFolder = 5, kNextPhoto = 6, kClearDone = 7, kAdd = 8, kCities = 9;
     std::vector<MenuEntry> entries;
     auto size = [&](int id, WidgetSize s, const wchar_t* label) { entries.push_back({label, id, w.size == s, !WidgetSupports(w.kind, s)}); };

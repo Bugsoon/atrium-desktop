@@ -46,6 +46,7 @@ enum MenuCmd : UINT {
     CmdStageAdd,
     CmdRunAs,
     CmdProperties,
+    CmdNewFileBox,
 };
 constexpr int kCmdRecent = 2000;
 constexpr int kCmdExtra = 4000;
@@ -291,8 +292,10 @@ void ShowBarContextMenu(const AppMenuEnv& env, POINT pt)
     const bool barOn = env.barOn();
     const bool stageOn = env.stage && env.stage->Enabled();
     std::vector<MenuEntry> entries = {{Tr(L"Appearance Settings…"), CmdSettings}, {}, {Tr(L"Show Desktop"), CmdDesktop}, {Tr(L"Task Manager"), CmdTaskManager}};
-    if (widgetsOn)
+    if (widgetsOn) {
         entries.push_back({Tr(L"Add Widgets…"), CmdWidgets});
+        entries.push_back({Tr(L"New File Box"), CmdNewFileBox});
+    }
     entries.push_back({});
     entries.push_back({Tr(L"Taskbar"), CmdToggle, barOn});
     entries.push_back({Tr(L"Desktop Widgets"), CmdWidgetsModule, widgetsOn});
@@ -303,6 +306,10 @@ void ShowBarContextMenu(const AppMenuEnv& env, POINT pt)
         switch (cmd) {
         case CmdSettings: env.openSettings(nullptr); break;
         case CmdWidgets: env.openSettings(L"widgets"); break;
+        case CmdNewFileBox:
+            if (env.addFileBox)
+                env.addFileBox();
+            break;
         case CmdToggle: env.setBar(!env.barOn()); break;
         case CmdWidgetsModule: env.setWidgets(!env.widgetsOn()); break;
         case CmdDesktop: SendWinShortcut('D'); break;

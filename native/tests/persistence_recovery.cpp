@@ -406,6 +406,93 @@ void CheckSaveChromeRecord(const fs::path& root)
     Check(atrium::SaveChromeRecord(sysPath.wstring(), atrium::ChromeRecord{}), "SaveChromeRecord deletes empty system.json");
     Check(!fs::exists(sysPath), "system.json removed when ChromeRecord is Empty()");
     Check(!HasTmpFiles(dir), "SaveChromeRecord leaves no .tmp files");
+
+    // Sysicon-only record: ChromeRecord::Any() is true and system.json persists hiddenDesktopSysIcons.
+    atrium::ChromeRecord sysOnly{};
+    sysOnly.hiddenDesktopSysIcons = {atrium::DesktopSystemIcon::ControlPanel, atrium::DesktopSystemIcon::ThisPc, atrium::DesktopSystemIcon::ThisPc};
+    Check(!sysOnly.Empty() && sysOnly.Any(), "ChromeRecord::Any() is true when only hiddenDesktopSysIcons is non-empty");
+    Check(atrium::SaveChromeRecord(sysPath.wstring(), sysOnly), "SaveChromeRecord writes sysicon-only system.json");
+    winrt::Windows::Data::Json::JsonObject parsed{nullptr};
+    Check(ParseJsonFile(sysPath, parsed) && parsed.HasKey(L"hiddenDesktopSysIcons"), "system.json contains hiddenDesktopSysIcons array");
+    const auto arr = parsed.GetNamedArray(L"hiddenDesktopSysIcons");
+    Check(arr.Size() == 2 && std::wstring(arr.GetStringAt(0)) == L"this-pc" && std::wstring(arr.GetStringAt(1)) == L"control-panel",
+          "hiddenDesktopSysIcons is deduplicated and canonicalized");
+    Check(atrium::SaveChromeRecord(sysPath.wstring(), atrium::ChromeRecord{}), "SaveChromeRecord removes sysicon-only system.json when cleared");
+    Check(!fs::exists(sysPath), "system.json deleted after clearing hiddenDesktopSysIcons");
+}
+
+void CheckUndoLeftoverDesktopSysIcons(const fs::path& root)
+{
+    using namespace atrium;
+    const fs::path dir = root / L"undo_sysicons";
+    fs::create_directories(dir);
+    const fs::path sysPath = dir / L"system.json";
+
+    // Seed system.json with hiddenDesktopSysIcons + unknown token (must be ignored) and no taskbar/banner flags.
+    Check(WriteTextFile(sysPath.wstring(),
+                        LR"({"taskbarHidden":false,"autoHide":false,"quiet":false,"hiddenDesktopSysIcons":["this-pc","recycle-bin","invalid-id"]})"),
+          "seed sysicons system.json");
+
+    bool failRecycle = true;
+    std::vector<DesktopSystemIcon> restored;
+    int refreshCalls = 0;
+    UndoLeftoverOps ops{
+        .showTaskbars = [] {},
+        .setAutoHide = [](bool) { return true; },
+        .quietProfile = [] { return std::wstring{}; },
+        .setQuietProfile = [](const wchar_t*) { return true; },
+        .setAutoPlayBanner = [](bool) { return true; },
+        .saveRecord = [&](const ChromeRecord& rec) { return SaveChromeRecord(sysPath.wstring(), rec); },
+        .desktopSysIcons =
+            DesktopSysIconOps{
+                .isVisibleOnDesktop = [](DesktopSystemIcon) { return false; },
+                .setHidden =
+                    [&](DesktopSystemIcon icon, bool hidden) {
+                        if (hidden)
+                            return false;
+                        if (icon == DesktopSystemIcon::RecycleBin && failRecycle)
+                            return false;
+                        restored.push_back(icon);
+                        return true;
+                    },
+                .refreshDesktop = [&] { ++refreshCalls; },
+            },
+    };
+
+    ChromeRecord remaining{};
+    Check(ApplyUndoLeftover(sysPath.wstring(), ops, &remaining), "sysicon UndoLeftover pass 1 returns true");
+    Check(restored.size() == 1 && restored[0] == DesktopSystemIcon::ThisPc && refreshCalls == 1,
+          "pass 1 restores This PC, skips unknown token, and refreshes once");
+    Check(remaining.hiddenDesktopSysIcons.size() == 1 && remaining.hiddenDesktopSysIcons[0] == DesktopSystemIcon::RecycleBin && fs::exists(sysPath),
+          "pass 1 keeps failed Recycle Bin in remaining and system.json");
+
+    failRecycle = false;
+    Check(ApplyUndoLeftover(sysPath.wstring(), ops, &remaining), "sysicon UndoLeftover pass 2 retries failed Recycle Bin");
+    Check(restored.size() == 2 && restored[1] == DesktopSystemIcon::RecycleBin && refreshCalls == 2 && remaining.Empty() && !fs::exists(sysPath),
+          "pass 2 restores Recycle Bin and deletes system.json");
+
+    // Toggling taskbar/banners preserves hiddenDesktopSysIcons in system.json.
+    ChromeRecord preserved{};
+    preserved.hiddenDesktopSysIcons = {DesktopSystemIcon::ThisPc};
+    TaskbarChromeState tbState{};
+    TaskbarChromeOps tbOps{
+        .queryAutoHide = []() -> std::optional<bool> { return true; },
+        .setAutoHide = [](bool) { return true; },
+        .hasShellTaskbar = [] { return true; },
+        .hideTaskbars = [] {},
+        .showTaskbars = [] {},
+        .watch = [] {},
+        .stopWatch = [] {},
+        .scheduleRefit = [] {},
+        .setHidden = [](bool) {},
+        .saveRecord = [&](const ChromeRecord& rec) { return SaveChromeRecord(sysPath.wstring(), rec); },
+    };
+    ApplyTaskbarHidden(true, tbState, preserved, tbOps);
+    ApplyTaskbarHidden(false, tbState, preserved, tbOps);
+    winrt::Windows::Data::Json::JsonObject parsed{nullptr};
+    Check(fs::exists(sysPath) && ParseJsonFile(sysPath, parsed) && parsed.HasKey(L"hiddenDesktopSysIcons") &&
+              parsed.GetNamedArray(L"hiddenDesktopSysIcons").Size() == 1,
+          "toggling taskbar off preserves hiddenDesktopSysIcons in system.json");
 }
 
 void CheckUndoLeftoverRetry(const fs::path& root)
@@ -670,6 +757,7 @@ int main()
     CheckSystemChromeTaskbar();
     CheckSystemChromeBanners();
     CheckSaveChromeRecord(temp.path);
+    CheckUndoLeftoverDesktopSysIcons(temp.path);
     CheckUndoLeftoverRetry(temp.path);
     CheckStartupHandoffFromLeftover(temp.path);
     CheckLogonTaskDecisions();

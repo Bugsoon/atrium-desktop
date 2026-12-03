@@ -69,6 +69,7 @@ add_library(atrium_core_lib STATIC
     shell/app_registration.cpp
     shell/update_checker.cpp
     shell/system_chrome.cpp
+    shell/system_chrome_state.cpp
     shell/system_status.cpp
     shell/wifi.cpp
     shell/radios.cpp
@@ -98,6 +99,10 @@ add_library(atrium_core_lib STATIC
     shell/shell_launch.cpp
     shell/jump_list.cpp
     shell/folder_stacks.cpp
+    shell/file_box_fs.cpp
+    shell/file_box_transfer.cpp
+    shell/file_box_watch.cpp
+    shell/file_box_sysicons.cpp
     shell/wechat_source.cpp
     shell/wechat_open.cpp
     shell/feishu_source.cpp
@@ -153,6 +158,11 @@ add_library(atrium_core_lib STATIC
     ui/widget_calendar_face.cpp
     ui/widget_weather_face.cpp
     ui/widget_network_face.cpp
+    ui/widget_filebox_face.cpp
+    ui/widget_filebox.cpp
+    ui/widget_filebox_drawer.cpp
+    ui/widget_filebox_input.cpp
+    ui/widget_filebox_menu.cpp
     shell/notification_listener.cpp
     shell/usb_volume.cpp
     render/bar_painter.cpp

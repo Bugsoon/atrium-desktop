@@ -201,6 +201,9 @@ internal static partial class WidgetFaces
             case "calendar":
                 Calendar(c, size, w, h, now, p);
                 break;
+            case "filebox":
+                PaintFileBox(c, size, w, p);
+                break;
             case "battery":
                 {
                     double cx = w / 2, cy = h / 2 - 12, r = 44;

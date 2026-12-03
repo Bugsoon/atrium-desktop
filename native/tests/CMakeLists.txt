@@ -270,3 +270,18 @@ add_executable(desktop_agent_sched_tests desktop_agent_sched.cpp)
 target_link_libraries(desktop_agent_sched_tests PRIVATE atrium_core_lib)
 add_test(NAME desktop_agent_sched COMMAND desktop_agent_sched_tests --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/desktop_agent_sched")
 set_tests_properties(desktop_agent_sched PROPERTIES TIMEOUT 30)
+
+add_executable(widget_filebox_tests widget_filebox.cpp)
+target_link_libraries(widget_filebox_tests PRIVATE atrium_core_lib)
+add_test(NAME widget_filebox COMMAND widget_filebox_tests)
+set_tests_properties(widget_filebox PROPERTIES TIMEOUT 25)
+
+add_executable(widget_filebox_fs_tests widget_filebox_fs.cpp)
+target_link_libraries(widget_filebox_fs_tests PRIVATE atrium_core_lib)
+add_test(NAME widget_filebox_fs COMMAND widget_filebox_fs_tests)
+set_tests_properties(widget_filebox_fs PROPERTIES TIMEOUT 25)
+
+add_executable(file_box_sysicons_tests file_box_sysicons.cpp)
+target_link_libraries(file_box_sysicons_tests PRIVATE atrium_core_lib)
+add_test(NAME file_box_sysicons COMMAND file_box_sysicons_tests)
+set_tests_properties(file_box_sysicons PROPERTIES TIMEOUT 20)

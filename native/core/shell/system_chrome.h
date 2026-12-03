@@ -10,6 +10,8 @@
 // (`Atrium.exe --guard`, main.cpp) that watches a run hiding them.
 #pragma once
 
+#include "shell/file_box_sysicons.h"
+
 #include <windows.h>
 
 #include <array>
@@ -22,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace atrium {
 
@@ -71,8 +74,10 @@ struct ChromeRecord {
     bool quiet = false;
     std::wstring quietRestore;
     bool autoPlayBanner = false;
+    std::vector<DesktopSystemIcon> hiddenDesktopSysIcons;
 
-    bool Empty() const { return !taskbarHidden && !autoHide && !quiet && !autoPlayBanner; }
+    bool Empty() const { return !taskbarHidden && !autoHide && !quiet && !autoPlayBanner && hiddenDesktopSysIcons.empty(); }
+    bool Any() const { return !Empty(); }
     bool operator==(const ChromeRecord&) const = default;
 };
 
@@ -118,6 +123,7 @@ struct UndoLeftoverOps {
     std::function<bool(const wchar_t*)> setQuietProfile;
     std::function<bool(bool)> setAutoPlayBanner;
     std::function<bool(const ChromeRecord&)> saveRecord;
+    DesktopSysIconOps desktopSysIcons;
 };
 
 [[nodiscard]] bool SaveChromeRecord(const std::wstring& path, const ChromeRecord& record);
@@ -187,6 +193,10 @@ public:
     // empty window region (invisible and click-through). Takes effect at once while hidden.
     void SetTaskbarClear(bool clear);
     void SetBannersHidden(bool hidden);
+    // Syncs per-icon HideDesktopIcons\NewStartPanel entries for FileBox system icons.
+    // Only icons currently visible on the desktop are hidden and recorded in system.json.
+    void SyncDesktopSystemIcons(const std::vector<DesktopSystemIcon>& desired);
+    bool HasGuardedChanges() const { return CurrentRecord().Any(); }
     // Hides the taskbars again if Explorer has shown them (a restart of
     // Explorer, a display change); follows the user turning Do Not Disturb off.
     void Enforce();
@@ -230,6 +240,7 @@ private:
     std::wstring quietBefore_;   // the profile Atrium changed it from
     bool autoPlayBannerOurs_ = false; // Atrium turned the AutoPlay banners off; restore them
     bool autoPlayBannerReady_ = false; // AutoPlay banners are off (ours or already)
+    std::vector<DesktopSystemIcon> hiddenDesktopSysIcons_; // desktop system icons Atrium flipped visible -> hidden
     bool exiting_ = false;
     TaskbarReshowGuard reshowGuard_;
     HWINEVENTHOOK hook_ = nullptr;
